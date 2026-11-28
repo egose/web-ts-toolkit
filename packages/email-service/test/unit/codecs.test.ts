@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it, vi } from 'vitest';
-import { createEmailTemplateRegistry, type JsonObject } from '../../src';
+import { createEmailTemplateRegistry, type JsonObject, type SendGridSnapshot } from '../../src';
 import { MESSAGE_LIMITS as L } from '../../src/constants';
 import { canonicalJson } from '../../src/internal/canonical-json';
 import { encodeAdmissionKey, parseCommandIdentity, validatePreparedCommand } from '../../src/internal/command-codecs';
@@ -13,6 +13,7 @@ import {
   validateSnapshot,
   validateSmtpContent,
 } from '../../src/internal/message-codecs';
+import { readCapacityOption } from '../../src/internal/smtp-capacity';
 import {
   ATTACHMENT,
   command,
@@ -30,6 +31,22 @@ import {
 const canonical = (value: unknown) => canonicalJson(value, L.intentBytes, 'invalid_command');
 const BAD_INTENT = expect.objectContaining({ code: 'invalid_command' });
 const BAD_SNAPSHOT = expect.objectContaining({ code: 'invalid_snapshot' });
+
+const HTML_SNAPSHOT = {
+  version: 1,
+  kind: 'sendgrid',
+  provider: remoteCommand.provider,
+  template: { key: remoteCommand.templateKey, revision: remote.revision },
+  envelope: { from: FROM, to: [TO], cc: [], bcc: [] },
+  preparedAt: NOW,
+  expiresAt: NOW + 10_000,
+  priority: 0,
+  attachments: [],
+  correlation: {},
+  contentKind: 'html',
+  subject: ' Prévu 🔔 ',
+  html: '<p>通知 {{name}} 🌱</p>',
+} as const satisfies SendGridSnapshot;
 
 describe('canonical plain JSON', () => {
   it('uses lexical code-unit order for numeric/Unicode keys and JSON scalar spelling', () => {
@@ -143,6 +160,10 @@ describe('registry-independent admission identity and staged validation', () => 
     const staged = JSON.parse(JSON.stringify(prepared));
     const parsed = validatePreparedCommand(SCOPE, staged);
     expect(parsed).toEqual(prepared);
+    // These hashes were captured on the hosted-only V1 implementation.
+    expect(parsed.fingerprint).toBe('2740885b4d1e4d67c6b1364193dbb25d9915c4d8e613a1644b35c0f8dcc4a853');
+    expect(parsed.snapshotHash).toBe('cf50b72f3e106904277982dfec8a09bfea322925f45c8629824b5da659c3dad3');
+    expect(parsed.snapshot).not.toHaveProperty('contentKind');
     staged.snapshot.envelope.to[0].address = 'other@example.invalid';
     staged.snapshot.data.title = 'changed';
     staged.key.idempotencyKey = 'different';
@@ -159,7 +180,7 @@ describe('registry-independent admission identity and staged validation', () => 
       { scheduleAt: NOW + 2 },
       { version: 2 },
       { input: {} },
-      { snapshot: { ...prepared.snapshot, html: 'not for SendGrid' } },
+      { snapshot: { ...prepared.snapshot, html: 'not for hosted snapshots' } },
       { snapshot: { ...prepared.snapshot, expiresAt: prepared.snapshot.preparedAt } },
     ]) {
       expect(() => validatePreparedCommand(SCOPE, { ...prepared, ...update })).toThrow(BAD_SNAPSHOT);
@@ -167,6 +188,30 @@ describe('registry-independent admission identity and staged validation', () => 
     expect(() =>
       validatePreparedCommand(SCOPE, { ...prepared, snapshot: { ...prepared.snapshot, provider: command.provider } }),
     ).toThrow(expect.objectContaining({ code: 'provider_mismatch' }));
+  });
+
+  it('round-trips final SendGrid HTML and rejects changed content with a stale hash', () => {
+    const { identity } = parseCommandIdentity(SCOPE, remoteCommand);
+    const snapshot = { ...HTML_SNAPSHOT, text: '通知 {{name}} 🌱\n' };
+    const { snapshotHash } = validateSnapshot(snapshot);
+    const staged = {
+      version: 1,
+      scope: SCOPE,
+      key: identity.key,
+      scheduleAt: identity.scheduleAt,
+      intentHash: identity.intentHash,
+      fingerprint: identity.fingerprint,
+      snapshotHash,
+      snapshot,
+    };
+    const parsed = validatePreparedCommand(SCOPE, JSON.parse(JSON.stringify(staged)));
+    expect(parsed).toEqual(staged);
+    expect(Object.isFrozen(parsed.snapshot)).toBe(true);
+    for (const update of [{ subject: 'Changed' }, { html: '<p>Changed</p>' }, { text: 'Changed' }]) {
+      expect(() => validatePreparedCommand(SCOPE, { ...staged, snapshot: { ...snapshot, ...update } })).toThrow(
+        BAD_SNAPSHOT,
+      );
+    }
   });
 
   it('keeps stable identity independent of template revision and generated snapshot', async () => {
@@ -197,6 +242,7 @@ describe('snapshot wire fields', () => {
     expect(validateSnapshot(atLimit).snapshot).toEqual(atLimit);
     expect(() => validateSnapshot({ ...atLimit, text: `${text}x` })).toThrow(BAD_SNAPSHOT);
     expect(() => validateSnapshot({ ...base, html: undefined, text: 'body' })).toThrow(BAD_SNAPSHOT);
+    expect(() => validateSnapshot({ ...snapshot, contentKind: 'html' })).toThrow(BAD_SNAPSHOT);
   });
 
   it('allows SendGrid data up to its own depth, value and UTF-8 byte ceilings inside a snapshot', async () => {
@@ -211,6 +257,73 @@ describe('snapshot wire fields', () => {
     const exact = { a: 'é'.repeat((L.dataBytes - 8) / 2) };
     expect(validateSnapshot({ ...snapshot, data: exact }).snapshot).toHaveProperty('data', exact);
     expect(() => validateSnapshot({ ...snapshot, data: { a: `${exact.a}x` } })).toThrow(BAD_SNAPSHOT);
+  });
+
+  it('requires disjoint own-data fields for hosted and final HTML SendGrid snapshots', () => {
+    const { contentKind, subject, html, ...base } = HTML_SNAPSHOT;
+    const hosted = { ...base, templateId: remote.templateId, data: {} };
+    const getter = vi.fn(() => 'html');
+    const validated = validateSnapshot(HTML_SNAPSHOT).snapshot;
+    expect(validated).toEqual(HTML_SNAPSHOT);
+    expect(validated).not.toHaveProperty('text');
+    for (const invalid of [
+      { ...base, subject, html },
+      { ...base, contentKind, subject },
+      { ...base, contentKind, html },
+      { ...base, templateId: hosted.templateId },
+      { ...base, data: hosted.data },
+      { ...hosted, contentKind },
+      { ...hosted, contentKind: undefined },
+      { ...hosted, subject: undefined },
+      { ...hosted, html: undefined },
+      { ...hosted, text: undefined },
+      { ...HTML_SNAPSHOT, contentKind: 'hosted' },
+      { ...HTML_SNAPSHOT, templateId: undefined },
+      { ...HTML_SNAPSHOT, data: undefined },
+      Object.defineProperty({ ...HTML_SNAPSHOT }, 'contentKind', { enumerable: true, get: getter }),
+      Object.defineProperty({ ...HTML_SNAPSHOT }, 'text', { value: 'hidden' }),
+      Object.assign(Object.create({ subject }) as object, { ...base, contentKind, html }),
+    ]) {
+      expect(() => validateSnapshot(invalid)).toThrow(BAD_SNAPSHOT);
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it('checks nonempty SendGrid HTML parts and separate UTF-8 and escaped snapshot limits', () => {
+    const subject = ` ${'é'.repeat((L.subjectBytes - 2) / 2)} `;
+    const html = 'é'.repeat(L.htmlBytes / 2);
+    const text = '🌱'.repeat(L.textBytes / 4);
+    const atLimits = { ...HTML_SNAPSHOT, subject, html, text };
+    expect(validateSnapshot(atLimits).snapshot).toEqual(atLimits);
+    for (const update of [
+      { subject: `${subject}x` },
+      { subject: '   ' },
+      { subject: 'Subject\r\n' },
+      { html: `${html}x` },
+      { html: '' },
+      { html: '\ud800' },
+      { text: `${text}x` },
+      { text: '' },
+      { text: null },
+      { text: undefined },
+      { text: '\udc00' },
+      { html: '\0'.repeat(Math.ceil(L.snapshotBytes / 6)) },
+    ]) {
+      expect(() => validateSnapshot({ ...atLimits, ...update })).toThrow(BAD_SNAPSHOT);
+    }
+  });
+
+  it('rejects final SendGrid HTML with an SMTP capacity binding', () => {
+    const smtpCapacity = {
+      format: 'smtp-v2',
+      namespace: '00000000-0000-4000-8000-000000000001',
+      maxRecipients: 51,
+    } as const;
+    const snapshot = { ...HTML_SNAPSHOT, smtpCapacity };
+    expect(() => validateSnapshot(snapshot)).toThrow(BAD_SNAPSHOT);
+    expect(() => validateSnapshot(snapshot, readCapacityOption({ smtpCapacity }))).toThrow(
+      expect.objectContaining({ code: 'provider_mismatch' }),
+    );
   });
 
   it('preserves mailbox spelling and grouping while rejecting injection, duplicates and bad provider envelopes', () => {

@@ -16,20 +16,29 @@ function mailbox({ address, name }: Mailbox) {
 }
 
 function encode({ snapshot, attachments }: ProviderSubmission<SendGridSnapshot>): Buffer {
-  const { envelope, templateId, data, provider } = snapshot;
+  const { envelope, provider } = snapshot;
   const { from, replyTo, to, cc, bcc } = envelope;
+  const isHtml = snapshot.contentKind === 'html';
   const payload = JSON.stringify({
     personalizations: [
       {
         to: to.map(mailbox),
         ...(cc.length ? { cc: cc.map(mailbox) } : {}),
         ...(bcc.length ? { bcc: bcc.map(mailbox) } : {}),
-        dynamic_template_data: data,
+        ...(isHtml ? {} : { dynamic_template_data: snapshot.data }),
       },
     ],
     from: mailbox(from),
     ...(replyTo ? { reply_to: mailbox(replyTo) } : {}),
-    template_id: templateId,
+    ...(isHtml
+      ? {
+          subject: snapshot.subject,
+          content: [
+            ...(snapshot.text === undefined ? [] : [{ type: 'text/plain', value: snapshot.text }]),
+            { type: 'text/html', value: snapshot.html },
+          ],
+        }
+      : { template_id: snapshot.templateId }),
     ...(provider.mode === 'sandbox' ? { mail_settings: { sandbox_mode: { enable: true } } } : {}),
     ...(attachments.length
       ? {

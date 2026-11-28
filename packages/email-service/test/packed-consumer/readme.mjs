@@ -11,6 +11,7 @@ const snippets = {
   errors: { exports: 'configureSendGrid, hasEmailCode' },
   local: { exports: 'registry, welcomeCommand, prepared' },
   'sendgrid-template': { exports: 'reminder, stagedReminder' },
+  'sendgrid-html': { exports: 'stagedReceipt' },
   admission: {
     imports: "import { registry, welcomeCommand } from './readme-local.mjs';",
     exports: 'store, service, first, again',

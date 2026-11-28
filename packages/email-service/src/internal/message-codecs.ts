@@ -213,6 +213,19 @@ export function validateSmtpContent(input: unknown, code: EmailErrorCode = SNAPS
   );
 }
 
+/** Check the final HTML content fields shared by preparation and snapshot decoding. */
+export function validateSendGridHtmlContent(
+  input: unknown,
+  code: EmailErrorCode = SNAPSHOT,
+): Readonly<{ subject: string; html: string; text?: string }> {
+  const content = readRecord(input, ['subject', 'html'], ['text'], code);
+  const subject = validateSubject(content.subject, code);
+  const html = utf8String(content.html, L.htmlBytes, code);
+  const text = Object.hasOwn(content, 'text') ? utf8String(content.text, L.textBytes, code) : undefined;
+  if (!html || text === '') invalid(code);
+  return Object.freeze({ subject, html, ...(text === undefined ? {} : { text }) });
+}
+
 export function validateExpiry(
   input: unknown,
   preparedAt: UnixMs,
@@ -258,7 +271,7 @@ function readSnapshot(input: unknown, capacity?: CapacityContext): EmailSnapshot
       'attachments',
       'correlation',
     ],
-    ['subject', 'html', 'text', 'templateId', 'data', 'smtpCapacity'],
+    ['subject', 'html', 'text', 'templateId', 'data', 'smtpCapacity', 'contentKind'],
     SNAPSHOT,
   );
   if (dto.version !== EMAIL_FORMAT_VERSION || (dto.kind !== 'smtp' && dto.kind !== 'sendgrid')) invalid(SNAPSHOT);
@@ -277,14 +290,24 @@ function readSnapshot(input: unknown, capacity?: CapacityContext): EmailSnapshot
     attachments: validateAttachmentRefs(dto.attachments),
     correlation: validateCorrelation(dto.correlation),
   } as const;
+  const hasHostedFields = Object.hasOwn(dto, 'templateId') || Object.hasOwn(dto, 'data');
   if (provider.kind === 'smtp') {
-    if (Object.hasOwn(dto, 'templateId') || Object.hasOwn(dto, 'data')) invalid(SNAPSHOT);
+    if (hasHostedFields || Object.hasOwn(dto, 'contentKind')) invalid(SNAPSHOT);
     const content = validateSmtpContent({
       subject: dto.subject,
       ...(Object.hasOwn(dto, 'html') ? { html: dto.html } : {}),
       ...(Object.hasOwn(dto, 'text') ? { text: dto.text } : {}),
     });
     return Object.freeze({ ...common, kind: provider.kind, provider, ...capacityTag(capacity), ...content });
+  }
+  if (Object.hasOwn(dto, 'contentKind')) {
+    if (dto.contentKind !== 'html' || hasHostedFields) invalid(SNAPSHOT);
+    const content = validateSendGridHtmlContent({
+      subject: dto.subject,
+      html: dto.html,
+      ...(Object.hasOwn(dto, 'text') ? { text: dto.text } : {}),
+    });
+    return Object.freeze({ ...common, kind: provider.kind, provider, contentKind: dto.contentKind, ...content });
   }
   if (Object.hasOwn(dto, 'subject') || Object.hasOwn(dto, 'html') || Object.hasOwn(dto, 'text')) invalid(SNAPSHOT);
   return Object.freeze({

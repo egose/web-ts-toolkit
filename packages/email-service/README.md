@@ -1,8 +1,8 @@
 # `@web-ts-toolkit/email-service`
 
-Typed email preparation, queue admission and bounded submission for Node.js 24 or later. Prepare local Handlebars
-content for SMTP or validate SendGrid dynamic-template data. Preparation alone does not enqueue, and admission never
-sends mail.
+Typed email preparation, queue admission and bounded submission for Node.js 24 or later. Render local Handlebars
+content for SMTP, or prepare SendGrid mail using a hosted dynamic template or your application's finished HTML.
+Preparation alone does not enqueue, and admission never sends mail.
 
 ## Quickstart: enqueue and inspect a synthetic submission
 
@@ -99,6 +99,7 @@ separate processes using the same backing queue and authorized scope, with the s
 | --- | --- | --- |
 | Local Handlebars → SMTP | Root `defineLocalTemplate`; `/smtp` `createSmtpProvider` needs Nodemailer `>=10.6.0 <11` at runtime | Verified TLS, live only. 50 total To/Cc/Bcc by default; [opt in](#opt-in-to-larger-smtp-envelopes) for 51–1,000. |
 | Hosted SendGrid → HTTPS | Root `defineSendGridTemplate`; `/sendgrid` `createSendGridProvider`, no SDK or peer | Mail Send live or sandbox, V1 queue only. Freezes the template ID and data, not the active remote template version. |
+| [App-supplied HTML → SendGrid HTTPS](#prepare-app-supplied-html-for-sendgrid) | Root `defineSendGridHtmlTemplate`; same `/sendgrid` `createSendGridProvider` | Mail Send live or sandbox, V1 queue only. Freezes the subject, HTML and optional plain text. |
 | Memory queue | Root `createMemoryEmailStore`, no optional peer | Single instance, one process, non-durable. V1 defaults to 256 total jobs across scopes; no eviction to make room. |
 | Durable MongoDB queue | `/mongoose` `createMongooseEmailStore`, caller-owned Mongoose `>=9.12.2 <10` connection | Writable MongoDB 8.x WiredTiger replica set with journaled majority; [topology and catalog privileges](#durable-store-with-mongoose) and private collection read/write access. |
 | Project-owned attachments (default) | Root `AttachmentRef` and `AttachmentResolver`, no optional peer | Supply immutable, versioned refs; your project owns the bytes and their retention. |
@@ -254,6 +255,63 @@ const stagedReminder = await sendGridRegistry.prepare('example-app', {
 
 The command needs a `sendgrid` provider ref (`live` or `sandbox`) and the prepared envelope needs at least one To
 recipient. Preparation freezes the template ID and dynamic data, not SendGrid's active remote version.
+
+## Prepare app-supplied HTML for SendGrid
+
+Use `defineSendGridHtmlTemplate` when your application produces the final subject, HTML and optional plain text.
+This example stages a receipt under the same sandbox profile reference as the hosted example. It needs no
+credentials and performs no delivery. Import the helper and both types from the package root:
+
+<!-- example: sendgrid-html -->
+
+```typescript
+import {
+  createEmailTemplateRegistry,
+  defineSendGridHtmlTemplate,
+  type SendGridHtmlPreparedFields,
+  type SendGridHtmlTemplate,
+} from '@web-ts-toolkit/email-service';
+
+const receipt: SendGridHtmlTemplate<number> = defineSendGridHtmlTemplate({
+  kind: 'sendgrid-html',
+  revision: 'v1',
+  defaults: { from: { address: 'billing@example.invalid' } },
+  parseInput(value) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new Error('Expected order ID');
+    return value;
+  },
+  prepare(orderId): SendGridHtmlPreparedFields {
+    return {
+      to: [{ address: 'buyer@example.invalid' }],
+      subject: `Receipt for order ${orderId}`,
+      html: `<p>Payment received for order <strong>${orderId}</strong>.</p>`,
+      text: `Payment received for order ${orderId}.`, // Optional: omit this field for HTML-only mail.
+    };
+  },
+});
+
+const registry = createEmailTemplateRegistry({ receipt });
+const stagedReceipt = await registry.prepare('example-app', {
+  templateKey: 'receipt',
+  input: 42,
+  intent: { orderId: 42 },
+  key: { kind: 'single', idempotencyKey: 'receipt-42' },
+  provider: { kind: 'sendgrid', key: 'validation', mode: 'sandbox' },
+});
+```
+
+- The helper infers command input from `parseInput`. Return the final strings from `prepare` (sync or async).
+  The package preserves them as supplied, without Handlebars evaluation. Your application owns interpolation,
+  escaping untrusted values and any sanitization. This definition takes no `templateId` or `parseData`, and
+  `prepare` returns no `values`.
+- The subject must be nonblank and header-safe (up to 512 UTF-8 bytes). HTML must be nonempty (up to 512 KiB).
+  Plain text, when supplied, must be nonempty (up to 256 KiB); omit `text` instead of setting it to `undefined`,
+  `null` or `''`. These body limits are UTF-8 byte limits. The entire canonical V1 snapshot, including JSON
+  escaping, must fit within 1 MiB. The 64 KiB limit for hosted dynamic data does not apply to final HTML.
+- Both SendGrid variants need at least one To recipient and allow 50 total To/Cc/Bcc recipients on V1.
+  Envelope defaults, scheduling and expiry, priority, correlation, attachment refs and admission work the same
+  for both. Use `service.enqueue` to prepare and admit, or [relay the staged value](#stage-a-host-owned-outbox).
+  The SMTP capacity opt-in is for SMTP only.
 
 ## Enqueue or relay a job
 
@@ -411,7 +469,8 @@ const smtp = createSmtpProvider({
 ## Configure a SendGrid profile
 
 No SendGrid SDK or peer is required. Supply an explicit Mail Send key from your host's secret configuration.
-Use the profile's `ref` in a command for a template registered with `defineSendGridTemplate`.
+Use the same profile's `ref` in commands for `defineSendGridTemplate` and `defineSendGridHtmlTemplate` definitions.
+Existing hosted definitions and snapshots keep their API and shape.
 
 <!-- example: sendgrid-profile -->
 
@@ -424,9 +483,12 @@ function validationProfile(apiKey: string) {
 ```
 
 - `mode` defaults to `'live'`. `'sandbox'` only validates a request; keep it distinct from a live profile. The
-  prepared snapshot's provider kind, key and mode must match. `prepare` does no network I/O and maps the
-  frozen envelope, dynamic data and verified attachment bytes to a single personalization with the requested
-  template ID. This entrypoint does not manage templates or pin their active SendGrid versions.
+  prepared snapshot's provider kind, key and mode must match. For both variants, `prepare` does no network I/O.
+  It preserves To/Cc/Bcc grouping in one personalization and includes From, optional Reply-To and verified
+  Base64 attachments (up to five, 2 MiB each and 5 MiB total before encoding).
+- Hosted mail uses message-level `template_id` and `personalizations[0].dynamic_template_data`. The profile does
+  not manage templates or pin their active SendGrid versions. Final HTML uses a message-level `subject` and
+  `content`: `text/plain` first if supplied, then `text/html`. HTML requests carry no hosted template fields.
 - `submit({ signal, timeoutMs })` makes at most one POST to `https://api.sendgrid.com/v3/mail/send` over
   verified TLS 1.2+. No endpoint override, redirects, implicit retries or connection sharing. The JSON body is
   capped at 8 MiB and the complete HTTP response at 64 KiB. Abort or deadline closes the connection; it cannot
@@ -437,6 +499,21 @@ function validationProfile(apiKey: string) {
   permanent rejections. Other statuses (including `5xx`), incomplete or invalid HTTP, and uncertain transport
   failures do not authorize a retry. The adapter never schedules a retry. Direct submissions are unmanaged and
   provide no durable queue guarantees. Keep raw HTTP tracing off around credentials and message data.
+
+### Roll out or roll back SendGrid HTML
+
+In custom providers and stores, both variants have `snapshot.kind === 'sendgrid'`. Once narrowed to SendGrid,
+check `snapshot.contentKind === 'html'` before reading `subject`, `html` or optional `text`. Otherwise, the
+snapshot has `templateId` and `data` and no `contentKind` field. Route HTML only to profiles that support it.
+
+1. Upgrade every reader of the affected V1 queue or staged outbox before enabling HTML producers. This includes
+   relays, services doing admission replay, workers and providers, admin and maintenance processes, and custom
+   adapters. Older decoders reject HTML snapshots. Existing hosted jobs need no backfill or new API key, and the
+   bundled MongoDB store needs no catalog migration.
+2. To roll back, stop staging and enqueueing new HTML first. Keep compatible readers until pending HTML outbox
+   entries and jobs (including retries and unknown holds) have been handled and no retained HTML snapshots remain.
+   Let normal retention and cleanup prune terminal payloads; a queue with no due jobs can still contain them.
+   Do not regenerate or resend messages to downgrade.
 
 ## In-process store for tests and development
 

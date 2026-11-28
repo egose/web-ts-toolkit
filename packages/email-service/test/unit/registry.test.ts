@@ -1,5 +1,13 @@
+import { Buffer } from 'node:buffer';
 import { describe, expect, it, vi } from 'vitest';
-import { createEmailTemplateRegistry, defineSendGridTemplate, EmailError, type PrepareContext } from '../../src';
+import {
+  createEmailTemplateRegistry,
+  defineSendGridHtmlTemplate,
+  defineSendGridTemplate,
+  EmailError,
+  type PrepareContext,
+  type SendGridHtmlPreparedFields,
+} from '../../src';
 import { DEFAULT_EXPIRY_MS, MAX_EXPIRY_MS, MESSAGE_LIMITS as L } from '../../src/constants';
 import {
   ATTACHMENT,
@@ -10,6 +18,7 @@ import {
   local,
   ManualClock,
   NOW,
+  parseTitle,
   remote,
   remoteCommand,
   SCOPE,
@@ -359,5 +368,241 @@ describe('template registry', () => {
     });
     expect(fields.values.title).toBe('later');
     expect(parseData).toHaveBeenCalledOnce();
+  });
+});
+
+describe('SendGrid final HTML preparation', () => {
+  const finalHtml = defineSendGridHtmlTemplate({
+    kind: 'sendgrid-html',
+    revision: 'rev1',
+    defaults: { from: FROM },
+    parseInput: parseTitle,
+    prepare: (title) => ({ to: [TO], subject: title, html: `<p>${title}</p>` }),
+  });
+  const htmlCommand = { ...remoteCommand, templateKey: 'finalHtml', input: 'Receipt' } as const;
+  const invalidSnapshot = { code: 'invalid_snapshot' };
+
+  it('freezes the supplied strings and delivery fields without evaluating Handlebars', async () => {
+    const cc = { address: 'cc@example.invalid' };
+    const bcc = { address: 'bcc@example.invalid' };
+    const replyTo = { address: 'reply@example.invalid' };
+    const provider = { ...SENDGRID, mode: 'live' } as const;
+    const render = vi.fn(() => 'should remain literal');
+    const subject = ' Reçu {{render}} 🌱 ';
+    const html = '<p>通知 {{render}} &amp; 🌱</p>\n';
+    const text = ' 通知 {{render}} 🌱\n';
+    const output = {
+      subject,
+      html,
+      text,
+      to: [{ ...TO }],
+      cc: [cc],
+      bcc: [bcc],
+      attachments: [{ ...ATTACHMENT }],
+      expiresAt: NOW + MAX_EXPIRY_MS,
+      priority: 9,
+      correlation: { trace: 'first' },
+    };
+    const prepare = vi.fn(() => {
+      queueMicrotask(() => {
+        output.subject = 'Changed';
+        output.html = 'Changed';
+        output.text = 'Changed';
+        output.to[0]!.address = 'changed@example.invalid';
+        output.attachments[0]!.filename = 'changed.pdf';
+        output.correlation.trace = 'changed';
+      });
+      return output;
+    });
+    const registry = createEmailTemplateRegistry(
+      { finalHtml: { ...finalHtml, defaults: { from: FROM, replyTo }, prepare }, remote },
+      { clock: new ManualClock(), helpers: { render } },
+    );
+    const scheduleAt = output.expiresAt - 1;
+    const staged = await registry.prepare(SCOPE, { ...htmlCommand, provider, scheduleAt });
+    expect(staged.scheduleAt).toBe(scheduleAt);
+    expect(staged.snapshot).toEqual({
+      version: 1,
+      kind: 'sendgrid',
+      provider,
+      contentKind: 'html',
+      template: { key: 'finalHtml', revision: 'rev1' },
+      envelope: { from: FROM, replyTo, to: [TO], cc: [cc], bcc: [bcc] },
+      preparedAt: NOW,
+      expiresAt: output.expiresAt,
+      priority: 9,
+      attachments: [ATTACHMENT],
+      correlation: { trace: 'first' },
+      subject,
+      html,
+      text,
+    });
+    expect(prepare).toHaveBeenCalledWith(
+      htmlCommand.input,
+      expect.objectContaining({ scope: SCOPE, key: htmlCommand.key, templateKey: 'finalHtml', provider, now: NOW }),
+    );
+    expect(output.html).toBe('Changed');
+    expect(render).not.toHaveBeenCalled();
+    expect(Object.isFrozen(staged.snapshot)).toBe(true);
+    expect(Object.isFrozen(staged.snapshot.envelope.to[0])).toBe(true);
+    expect(Object.isFrozen(staged.snapshot.attachments[0])).toBe(true);
+    await expect(registry.prepare(SCOPE, remoteCommand)).resolves.toHaveProperty(
+      'snapshot.templateId',
+      remote.templateId,
+    );
+  });
+
+  it('captures asynchronous output in the first fulfillment observer and omits absent text', async () => {
+    const output = { to: [TO], subject: 'Receipt', html: '<p>{{literal}} 🌱</p>' };
+    const gate = deferred<typeof output>();
+    const registry = createEmailTemplateRegistry(
+      { finalHtml: { ...finalHtml, prepare: () => gate.promise } },
+      { clock: new ManualClock() },
+    );
+    const pending = registry.prepare(SCOPE, htmlCommand);
+    gate.resolve(output);
+    queueMicrotask(() => Object.assign(output, { html: 'Changed', text: 'Added later' }));
+
+    const { snapshot } = await pending;
+    expect(output.html).toBe('Changed');
+    expect(snapshot).toMatchObject({
+      kind: 'sendgrid',
+      provider: SENDGRID,
+      contentKind: 'html',
+      subject: 'Receipt',
+      html: '<p>{{literal}} 🌱</p>',
+      expiresAt: NOW + DEFAULT_EXPIRY_MS,
+    });
+    expect(Object.hasOwn(snapshot, 'text')).toBe(false);
+  });
+
+  it('rejects wrong provider refs before callbacks and disallows SMTP capacity', async () => {
+    const parseInput = vi.fn(finalHtml.parseInput);
+    const prepare = vi.fn(finalHtml.prepare);
+    const definitions = { finalHtml: { ...finalHtml, parseInput, prepare } };
+    const registry = createEmailTemplateRegistry(definitions);
+    const call = (command: unknown) => registry.prepare(SCOPE, command as Parameters<typeof registry.prepare>[1]);
+    await expect(call({ ...htmlCommand, provider: SMTP })).rejects.toMatchObject({ code: 'provider_mismatch' });
+    await expect(call({ ...htmlCommand, provider: { ...SENDGRID, kind: 'sendgrid-html' } })).rejects.toMatchObject({
+      code: 'invalid_command',
+    });
+    await expect(call({ ...htmlCommand, provider: { ...SENDGRID, mode: 'preview' } })).rejects.toMatchObject({
+      code: 'invalid_command',
+    });
+    expect(() =>
+      createEmailTemplateRegistry(definitions, {
+        smtpCapacity: { format: 'smtp-v2', namespace: '00000000-0000-4000-8000-000000000001', maxRecipients: 51 },
+      }),
+    ).toThrow(expect.objectContaining({ code: 'invalid_config' }));
+    expect(parseInput).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
+  it('requires exact own data properties on JavaScript definitions', () => {
+    const getter = vi.fn(() => finalHtml.parseInput);
+    const { parseInput, ...rest } = finalHtml;
+    const invalid = [
+      rest,
+      Object.assign(Object.create({ parseInput }) as object, rest),
+      Object.defineProperty({ ...finalHtml }, 'parseInput', { get: getter }),
+      Object.defineProperty({ ...finalHtml }, 'prepare', { enumerable: false }),
+      { ...finalHtml, parseData: remote.parseData },
+      { ...finalHtml, html: inline('<p>Not a source</p>') },
+      ...['parseData', 'templateId', 'subject', 'html', 'text', 'values', 'extra'].map((key) => ({
+        ...finalHtml,
+        [key]: undefined,
+      })),
+    ];
+    for (const value of invalid) {
+      expect(() => createEmailTemplateRegistry({ finalHtml: value as typeof finalHtml })).toThrow(
+        expect.objectContaining({ code: 'invalid_config' }),
+      );
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it('rejects missing, malformed or mixed output fields without using accessors', async () => {
+    const output = { to: [TO], subject: 'Receipt', html: '<p>Body</p>' };
+    const getter = vi.fn(() => 'Text');
+    const invalid = [
+      { to: [TO], html: output.html },
+      { to: [TO], subject: output.subject },
+      { ...output, subject: '   ' },
+      { ...output, subject: 'Receipt\r\n' },
+      { ...output, subject: '\ud800' },
+      { ...output, html: '' },
+      { ...output, html: '\ud800' },
+      { ...output, text: '' },
+      { ...output, text: null },
+      { ...output, text: undefined },
+      { ...output, text: '\udc00' },
+      { ...output, values: { title: 'Hosted data' } },
+      { ...output, templateId: remote.templateId },
+      { ...output, data: undefined },
+      { ...output, contentKind: 'html' },
+      { ...output, [Symbol('extra')]: true },
+      { ...output, to: [], bcc: [TO] },
+      Object.assign(Object.create({ html: output.html }) as object, { to: [TO], subject: output.subject }),
+      Object.defineProperty({ ...output }, 'text', { enumerable: true, get: getter }),
+      Object.defineProperty({ ...output }, 'html', { enumerable: false }),
+    ];
+    const prepare = vi.fn<typeof finalHtml.prepare>();
+    const registry = createEmailTemplateRegistry({ finalHtml: { ...finalHtml, prepare } });
+    for (const value of invalid) {
+      prepare.mockReturnValueOnce(value as SendGridHtmlPreparedFields);
+      await expect(registry.prepare(SCOPE, htmlCommand)).rejects.toMatchObject(invalidSnapshot);
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it('accepts the exact UTF-8 limits, including HTML beyond the hosted data cap', async () => {
+    const output = {
+      to: [TO],
+      subject: 'é'.repeat(L.subjectBytes / 2),
+      html: 'é'.repeat(L.htmlBytes / 2),
+      text: '🌱'.repeat(L.textBytes / 4),
+    };
+    expect(Buffer.byteLength(output.html)).toBeGreaterThan(L.dataBytes);
+    const prepare = vi.fn(() => output);
+    const registry = createEmailTemplateRegistry({ finalHtml: { ...finalHtml, prepare } });
+    const { snapshot } = await registry.prepare(SCOPE, htmlCommand);
+    expect(snapshot).toMatchObject({ subject: output.subject, html: output.html, text: output.text });
+
+    for (const field of ['subject', 'html', 'text'] as const) {
+      prepare.mockReturnValueOnce({ ...output, [field]: `${output[field]}x` });
+      await expect(registry.prepare(SCOPE, htmlCommand)).rejects.toMatchObject(invalidSnapshot);
+    }
+  });
+
+  it('rejects individually valid HTML whose JSON escaping exceeds the whole snapshot bound', async () => {
+    const html = '\n'.repeat(L.htmlBytes);
+    const prepare = () => ({ to: [TO], subject: 'Receipt', html });
+    const registry = createEmailTemplateRegistry({ finalHtml: { ...finalHtml, prepare } });
+    await expect(registry.prepare(SCOPE, htmlCommand)).rejects.toMatchObject(invalidSnapshot);
+  });
+
+  it('preserves callback error redaction and holds a timed-out preparation slot until settlement', async () => {
+    const clock = new ManualClock();
+    const gate = deferred<SendGridHtmlPreparedFields>();
+    const prepare = vi.fn(finalHtml.prepare);
+    const registry = createEmailTemplateRegistry({ finalHtml: { ...finalHtml, prepare } }, { clock, maxPending: 1 });
+    await expect(registry.prepare(SCOPE, { ...htmlCommand, input: '' })).rejects.toMatchObject({
+      code: 'invalid_input',
+      message: 'Invalid template input.',
+    });
+    expect(prepare).not.toHaveBeenCalled();
+    prepare.mockRejectedValueOnce(new EmailError('invalid_snapshot'));
+    await expect(registry.prepare(SCOPE, htmlCommand)).rejects.toMatchObject({ code: 'preparation_failed' });
+
+    prepare.mockReturnValueOnce(gate.promise);
+    const pending = registry.prepare(SCOPE, htmlCommand, { timeoutMs: 50 });
+    const failure = expect(pending).rejects.toMatchObject({ code: 'deadline' });
+    clock.advance(50);
+    await failure;
+    expect(prepare.mock.calls.at(-1)?.[1].signal.aborted).toBe(true);
+    await expect(registry.prepare(SCOPE, htmlCommand)).rejects.toMatchObject({ code: 'busy' });
+    gate.resolve({ to: [TO], subject: 'Too late', html: '<p>Too late</p>' });
+    await gate.promise;
+    await expect(registry.prepare(SCOPE, htmlCommand)).resolves.toHaveProperty('snapshot.subject', 'Receipt');
   });
 });

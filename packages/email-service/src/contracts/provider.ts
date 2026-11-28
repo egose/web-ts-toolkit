@@ -133,6 +133,7 @@ export type ProviderSubmission<M extends EmailSnapshot> = {
 
 export type ProviderCall = { signal: AbortSignal; timeoutMs: number };
 export type SmtpSnapshot = Extract<EmailSnapshot, { kind: 'smtp' }>;
+/** Narrow final HTML with `snapshot.contentKind === 'html'`. Hosted template snapshots omit `contentKind`. */
 export type SendGridSnapshot = Extract<EmailSnapshot, { kind: 'sendgrid' }>;
 
 export interface PreparedEmailSubmission {

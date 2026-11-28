@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createEmailAdmin, createEmailWorker, createMemoryEmailStore, EmailError } from '@web-ts-toolkit/email-service';
 import { configureSendGrid, hasEmailCode } from './readme-build/readme-errors.mjs';
 import { prepared, welcomeCommand } from './readme-build/readme-local.mjs';
 import { stagedReminder } from './readme-build/readme-sendgrid-template.mjs';
+import { stagedReceipt } from './readme-build/readme-sendgrid-html.mjs';
 import { store, first, again } from './readme-build/readme-admission.mjs';
 import { enqueueSevenDayReminder } from './readme-build/readme-scheduled-reminder.mjs';
 import { writeReminder, makeReminderRelay } from './readme-build/readme-outbox.mjs';
@@ -72,6 +74,7 @@ assert.deepEqual(resumed.items[0].job, admission.items[0].job);
 
 assert.equal(stagedReminder.version, 1);
 assert.equal(stagedReminder.snapshot.kind, 'sendgrid');
+assert.equal(Object.hasOwn(stagedReminder.snapshot, 'contentKind'), false);
 assert.equal(stagedReminder.snapshot.templateId, 'd-0123456789abcdeffedcba9876543210');
 assert.equal(stagedReminder.snapshot.data.hours, 2);
 assert.equal(stagedReminder.snapshot.envelope.to[0].address, 'recipient@example.invalid');
@@ -96,6 +99,23 @@ assert.equal(admitted.job.state, 'queued');
 
 const profile = validationProfile('synthetic-key');
 assert.deepEqual(profile.ref, stagedReminder.snapshot.provider);
+assert.deepEqual(profile.ref, stagedReceipt.snapshot.provider);
+assert.equal(stagedReceipt.version, 1);
+assert.equal(stagedReceipt.snapshot.kind, 'sendgrid');
+assert.equal(stagedReceipt.snapshot.contentKind, 'html');
+assert.equal(stagedReceipt.snapshot.subject, 'Receipt for order 42');
+assert.equal(stagedReceipt.snapshot.html, '<p>Payment received for order <strong>42</strong>.</p>');
+assert.equal(stagedReceipt.snapshot.text, 'Payment received for order 42.');
+assert.equal(Object.hasOwn(stagedReceipt.snapshot, 'templateId'), false);
+assert.equal(Object.hasOwn(stagedReceipt.snapshot, 'data'), false);
+const htmlSubmission = profile.prepare({
+  jobId: randomUUID(),
+  attemptId: randomUUID(),
+  snapshot: stagedReceipt.snapshot,
+  attachments: [],
+});
+assert.equal(typeof htmlSubmission.submit, 'function'); // Preflight through the same profile; no submission.
+
 const validated = { outcome: 'validated', retry: 'never', stage: 'http', reason: 'sendgrid_validated' };
 let submissions = 0;
 const worker = makeWorker(memoryStore, [

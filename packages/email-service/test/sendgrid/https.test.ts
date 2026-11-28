@@ -13,6 +13,7 @@ import {
   attachment,
   call,
   fixedResponse,
+  htmlSubmission,
   listen,
   openLoopbackHttps,
   PROFILE,
@@ -232,6 +233,77 @@ describe('SendGrid fixed HTTPS POST', () => {
       expect(body).toEqual(Buffer.from(JSON.stringify(expected)));
     }
     await expectClosed(server, trace, 2);
+  });
+
+  it('uses the same live profile for hosted templates and final HTML, and includes plain text first in sandbox', async () => {
+    const sandboxKey = 'synthetic-sandbox-token';
+    const server = await https(({ request, socket }) =>
+      socket.write(fixedResponse(request.headers.authorization === `Bearer ${sandboxKey}` ? 200 : 202)),
+    );
+    const trace = traceLoopback(server.port, tls.ca);
+    const live = createSendGridProfile(PROFILE, trace.io);
+    const sandbox = createSendGridProfile({ ...PROFILE, apiKey: sandboxKey, mode: 'sandbox' }, trace.io);
+    const subject = ' Prévu {{order}} 🌱 ';
+    const html = '<p lang="fr">Été {{order}} — 📬</p>\n';
+    const text = 'Été {{order}} — 📬\n';
+    const packet = attachment(Uint8Array.of(1, 2, 3), 'café.txt', 'text/plain');
+    const hosted = live.prepare(submission());
+    const liveHtml = live.prepare(htmlSubmission({ subject, html }));
+    const sandboxHtml = sandbox.prepare(
+      htmlSubmission(
+        {
+          provider: sandbox.ref,
+          envelope: {
+            from: { address: 'Sender@Example.INVALID', name: 'Séndér' },
+            to: [{ address: 'To@Example.INVALID', name: 'Visíble' }],
+            cc: [{ address: 'Copy@Example.INVALID' }],
+            bcc: [{ address: 'Blind@example.invalid' }],
+            replyTo: { address: 'Reply@Example.INVALID' },
+          },
+          subject,
+          html,
+          text,
+        },
+        [packet],
+      ),
+    );
+    expect(trace.dns.names).toEqual([]);
+    await expect(hosted.submit(call())).resolves.toEqual(ACCEPTED);
+    await expect(liveHtml.submit(call())).resolves.toEqual(ACCEPTED);
+    await expect(sandboxHtml.submit(call())).resolves.toEqual(VALIDATED);
+    expect(trace.requests).toHaveLength(3);
+    expect(server.posts.map(({ body }) => JSON.parse(body.toString('utf8')))).toStrictEqual([
+      {
+        personalizations: [{ to: [{ email: 'To@Example.INVALID' }], dynamic_template_data: { name: 'Example' } }],
+        from: { email: 'From@Example.INVALID' },
+        template_id: TEMPLATE_ID,
+      },
+      {
+        personalizations: [{ to: [{ email: 'To@Example.INVALID' }] }],
+        from: { email: 'From@Example.INVALID' },
+        subject,
+        content: [{ type: 'text/html', value: html }],
+      },
+      {
+        personalizations: [
+          {
+            to: [{ email: 'To@Example.INVALID', name: 'Visíble' }],
+            cc: [{ email: 'Copy@Example.INVALID' }],
+            bcc: [{ email: 'Blind@example.invalid' }],
+          },
+        ],
+        from: { email: 'Sender@Example.INVALID', name: 'Séndér' },
+        reply_to: { email: 'Reply@Example.INVALID' },
+        subject,
+        content: [
+          { type: 'text/plain', value: text },
+          { type: 'text/html', value: html },
+        ],
+        mail_settings: { sandbox_mode: { enable: true } },
+        attachments: [{ content: 'AQID', filename: 'café.txt', type: 'text/plain', disposition: 'attachment' }],
+      },
+    ]);
+    await expectClosed(server, trace, 3);
   });
 
   it('keeps the largest permitted attachment total inside the encoded request cap', async () => {

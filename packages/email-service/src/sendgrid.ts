@@ -11,8 +11,9 @@ export type SendGridProviderOptions = {
 };
 
 /**
- * Create a SendGrid Mail Send profile with no SDK or peer. The endpoint is fixed and
- * TLS is verified. Construction and `prepare` do no network I/O; `submit` is one-shot
+ * Create a SendGrid Mail Send profile with no SDK or peer. Supports hosted dynamic templates
+ * and final HTML in live and sandbox modes. The endpoint is fixed and TLS is verified.
+ * Construction and `prepare` do no network I/O; `submit` is one-shot
  * with no redirects or retries. Live acceptance is not inbox delivery. Direct use is unmanaged.
  */
 export function createSendGridProvider(options: SendGridProviderOptions): EmailProvider<SendGridSnapshot> {

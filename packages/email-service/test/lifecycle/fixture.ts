@@ -4,6 +4,7 @@ import {
   createEmailTemplateRegistry,
   createEmailWorker,
   defineLocalTemplate,
+  defineSendGridHtmlTemplate,
   defineSendGridTemplate,
   type EmailEnvelope,
   type EmailProvider,
@@ -34,14 +35,19 @@ export const SENDGRID_HOST = 'api.sendgrid.com';
 export const GRID_ID = 'fixture.lifecycle-accepted';
 export const PRIVATE_REPLY = 'synthetic fixture reply, not result data';
 export const NAME = 'Wire & <fixture> 🌿';
-const ENVELOPE = {
+export const HTML_CONTENT = {
+  subject: ' Final HTML receipt 🌿 ',
+  html: ' <p>雪 &amp; {{literal}}</p>\r\n',
+  text: 'Receipt fallback 🌿\n',
+} as const;
+export const ENVELOPE = {
   from: { address: 'Sender@Example.INVALID', name: 'Fixture Sender' },
   to: [{ address: 'First+tag@Example.INVALID' }],
   cc: [{ address: 'Copy@Example.INVALID' }],
   bcc: [{ address: 'Blind@Example.INVALID' }],
   replyTo: { address: 'Replies@Example.INVALID' },
 } as const satisfies EmailEnvelope;
-const PACKET = attachment(Buffer.from([0, 255, 13, 10, 46, 16]));
+export const PACKET = attachment(Buffer.from([0, 255, 13, 10, 46, 16]));
 
 function parseName(input: unknown) {
   if (typeof input !== 'string') throw new Error('Expected a synthetic name');
@@ -49,13 +55,14 @@ function parseName(input: unknown) {
 }
 
 export function templates(expiresAt?: number) {
-  const prepare = vi.fn((name: string) => ({
+  const metadata = {
     ...ENVELOPE,
-    values: { name },
     ...(expiresAt === undefined ? {} : { expiresAt }),
     attachments: [PACKET.ref],
     correlation: { trace: 'local-only' },
-  }));
+  };
+  const prepare = vi.fn((name: string) => ({ ...metadata, values: { name } }));
+  const prepareHtml = vi.fn(() => ({ ...metadata, ...HTML_CONTENT }));
   const render = vi.fn(parseName);
   const shared = {
     revision: 'v1',
@@ -73,12 +80,19 @@ export function templates(expiresAt?: number) {
         html: { kind: 'inline', content: '<p>Hello {{name}}</p>' },
       }),
       remote: defineSendGridTemplate({ ...shared, kind: 'sendgrid', templateId: TEMPLATE_ID }),
+      customHtml: defineSendGridHtmlTemplate({
+        kind: 'sendgrid-html',
+        revision: shared.revision,
+        parseInput: parseName,
+        prepare: prepareHtml,
+      }),
     },
     { helpers: { render } },
   );
   return {
     registry,
     prepare,
+    prepareHtml,
     render,
     attachmentResolvers: { test: () => ({ status: 'found' as const, bytes: Buffer.from(PACKET.bytes) }) },
   };
@@ -232,7 +246,7 @@ async function openSubmission(
       expect(server.peers).toHaveLength(count);
       expect(server.posts).toHaveLength(count);
     },
-    async assertSubmission(_attemptId: string, index = 0) {
+    async assertSubmission(_attemptId: string, index = 0, contentKind?: 'html') {
       const post = server.posts[index];
       const peer = server.peers[index];
       if (!post || !peer) throw new Error('No SendGrid request observed');
@@ -255,12 +269,20 @@ async function openSubmission(
             to: [{ email: 'First+tag@Example.INVALID' }],
             cc: [{ email: 'Copy@Example.INVALID' }],
             bcc: [{ email: 'Blind@Example.INVALID' }],
-            dynamic_template_data: { name: NAME },
+            ...(contentKind === 'html' ? {} : { dynamic_template_data: { name: NAME } }),
           },
         ],
         from: { email: 'Sender@Example.INVALID', name: 'Fixture Sender' },
         reply_to: { email: 'Replies@Example.INVALID' },
-        template_id: TEMPLATE_ID,
+        ...(contentKind === 'html'
+          ? {
+              subject: HTML_CONTENT.subject,
+              content: [
+                { type: 'text/plain', value: HTML_CONTENT.text },
+                { type: 'text/html', value: HTML_CONTENT.html },
+              ],
+            }
+          : { template_id: TEMPLATE_ID }),
         ...(sandbox ? { mail_settings: { sandbox_mode: { enable: true } } } : {}),
         attachments: [
           { content: 'AP8NCi4Q', filename: 'packet.bin', type: 'application/octet-stream', disposition: 'attachment' },
