@@ -3,7 +3,7 @@ import type { ProviderCall, ProviderSubmission, SendGridSnapshot, SmtpSnapshot }
 import { MESSAGE_LIMITS } from '../../src/constants';
 import { createSendGridProfile } from '../../src/providers/sendgrid/profile';
 import { createSendGridProvider, type SendGridProviderOptions } from '../../src/sendgrid';
-import { attachment, call, PROFILE, submission } from './fixtures';
+import { attachment, call, htmlSubmission, PROFILE, submission } from './fixtures';
 
 describe('SendGrid public configuration and preflight', () => {
   it('accepts only an explicit bounded credential, profile key and optional mode', () => {
@@ -106,6 +106,34 @@ describe('SendGrid public configuration and preflight', () => {
       );
     }
     expect(privateGetter).not.toHaveBeenCalled();
+    expect(unused).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid final HTML synchronously, before DNS, TLS or HTTP', () => {
+    const unused = vi.fn(() => {
+      throw new Error('Unexpected I/O');
+    });
+    const provider = createSendGridProfile(PROFILE, { resolver: unused, connect: unused, request: unused });
+    const input = htmlSubmission({ subject: 'Ready', html: '<p>Ready</p>' });
+    const { snapshot } = input;
+    const getter = vi.fn(() => 'never read');
+    for (const invalid of [
+      { ...snapshot, contentKind: undefined },
+      { ...snapshot, contentKind: 'template' },
+      { ...snapshot, templateId: undefined },
+      { ...snapshot, data: {} },
+      { ...snapshot, subject: 'Ready\r\n' },
+      { ...snapshot, html: '' },
+      { ...snapshot, text: undefined },
+      { ...snapshot, html: '\0'.repeat(Math.ceil(MESSAGE_LIMITS.snapshotBytes / 6)) },
+      Object.defineProperty({ ...snapshot }, 'html', { enumerable: true, get: getter }),
+    ]) {
+      expect(() => provider.prepare({ ...input, snapshot: invalid } as ProviderSubmission<SendGridSnapshot>)).toThrow(
+        expect.objectContaining({ code: 'invalid_snapshot' }),
+      );
+    }
+    expect(() => provider.prepare(input)).not.toThrow();
+    expect(getter).not.toHaveBeenCalled();
     expect(unused).not.toHaveBeenCalled();
   });
 

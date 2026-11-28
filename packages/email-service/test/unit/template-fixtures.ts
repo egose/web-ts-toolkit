@@ -1,4 +1,4 @@
-import type { EmailClock } from '../../src';
+import type { EmailClock, PreparedEmailCommand } from '../../src';
 import { defineLocalTemplate, defineSendGridTemplate } from '../../src';
 
 export const NOW = 1_700_000_000_000;
@@ -55,6 +55,36 @@ export const command = {
   intent: { id: '1', type: 'test' },
 } as const;
 export const remoteCommand = { ...command, templateKey: 'remote', provider: SENDGRID } as const;
+
+/** V1 outbox emitted by the registry at 971344c230ab for SCOPE and remoteCommand using ManualClock. */
+export const LEGACY_SENDGRID_OUTBOX = {
+  version: 1,
+  scope: 'Tenant-1',
+  key: { kind: 'single', idempotencyKey: 'command_1' },
+  scheduleAt: null,
+  intentHash: '3aecd86ce199b0da77a7e84d128fb19a1e04f92a138d00f592c4ea83d3c3f91d',
+  fingerprint: '10440f326cd0b6f4c810c6809ac5c2bfe922de9254bb382af362653b07b35929',
+  snapshotHash: 'cf50b72f3e106904277982dfec8a09bfea322925f45c8629824b5da659c3dad3',
+  snapshot: {
+    version: 1,
+    template: { key: 'remote', revision: 'rev1' },
+    preparedAt: 1_700_000_000_000,
+    expiresAt: 1_700_086_400_000,
+    kind: 'sendgrid',
+    provider: { kind: 'sendgrid', key: 'sg-profile', mode: 'sandbox' },
+    envelope: {
+      from: { address: 'sender@example.invalid', name: 'Synthetic sender' },
+      to: [{ address: 'Receiver@xn--example.invalid' }],
+      cc: [],
+      bcc: [],
+    },
+    priority: 0,
+    attachments: [],
+    correlation: {},
+    templateId: 'd-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',
+    data: { title: '<a>&"' },
+  },
+} as const satisfies PreparedEmailCommand;
 
 export function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;

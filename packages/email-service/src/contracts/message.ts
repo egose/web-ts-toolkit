@@ -76,6 +76,24 @@ type SnapshotFields = {
   readonly correlation: Correlation;
 };
 
+type SendGridContent =
+  | {
+      readonly contentKind?: never;
+      readonly templateId: string;
+      readonly data: JsonObject;
+      readonly subject?: never;
+      readonly html?: never;
+      readonly text?: never;
+    }
+  | {
+      readonly contentKind: 'html';
+      readonly subject: string;
+      readonly html: string;
+      readonly text?: string;
+      readonly templateId?: never;
+      readonly data?: never;
+    };
+
 /** Frozen sending data for retries. Treat it as sensitive; SendGrid's active remote version is not pinned. */
 export type EmailSnapshot = SnapshotFields &
   (
@@ -83,17 +101,16 @@ export type EmailSnapshot = SnapshotFields &
         readonly kind: 'smtp';
         readonly provider: Extract<ProviderRef, { kind: 'smtp' }>;
         readonly smtpCapacity?: SmtpCapacity;
+        readonly contentKind?: never;
         readonly subject: string;
         readonly html?: string;
         readonly text?: string;
       }
-    | {
+    | ({
         readonly kind: 'sendgrid';
         readonly provider: Extract<ProviderRef, { kind: 'sendgrid' }>;
         readonly smtpCapacity?: never;
-        readonly templateId: string;
-        readonly data: JsonObject;
-      }
+      } & SendGridContent)
   );
 
 /** Versioned, sensitive outbox value. Store it with the host's business write, then relay it unchanged. */

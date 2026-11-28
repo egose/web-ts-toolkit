@@ -6,6 +6,7 @@ import { createLifecycle, readyQueue, SENDGRID_HOST, type Lifecycle } from './fi
 import { lifecycleFences } from './fences';
 import { lifecycleOutcomes } from './outcomes';
 import { lifecycleScopes } from './scopes';
+import { lifecycleSendGridHtml } from './sendgrid-html';
 
 let tls: ReturnType<typeof createSmtpTlsFixture>;
 let current: Lifecycle | undefined;
@@ -41,3 +42,4 @@ lifecycleOutcomes(fixture);
 lifecycleFences(fixture);
 lifecycleBatches(fixture);
 lifecycleScopes(fixture);
+lifecycleSendGridHtml(fixture);

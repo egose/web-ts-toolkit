@@ -27,9 +27,22 @@ function createBatch<T extends email.TemplateMap>(service: email.EmailService<T>
   return email.createEmailBatchService({ service, worker });
 }
 
+const invoiceTemplate = email.defineSendGridHtmlTemplate({
+  kind: 'sendgrid-html',
+  revision: 'v1',
+  parseInput(input) {
+    if (typeof input !== 'number') throw new Error('Expected invoice number');
+    return input;
+  },
+  prepare(input): email.SendGridHtmlPreparedFields {
+    return { subject: `Invoice ${input.toFixed()}`, html: `<p>Invoice ${input}</p>` };
+  },
+}) satisfies email.SendGridHtmlTemplate<number>;
+
 type Templates = {
   welcome: email.LocalTemplate<string, { name: string }>;
   reminder: email.SendGridTemplate<{ hours: number }, { hours: number }>;
+  invoice: typeof invoiceTemplate;
 };
 
 function admissionOnly(service: email.EmailService<Templates>, staged: email.PreparedEmailCommand) {
@@ -62,10 +75,19 @@ function checkTemplateCommands(
     intent: { hours: 2 },
     provider: { kind: 'sendgrid', key: 'test', mode: 'sandbox' },
   } satisfies email.TemplateCommand<Templates>;
+  const invoice = {
+    templateKey: 'invoice',
+    input: 42,
+    intent: { invoiceId: 42 },
+    provider: reminder.provider,
+  } satisfies email.TemplateCommand<Templates>;
 
   acceptShared(welcome);
   acceptShared(reminder);
+  acceptShared(invoice);
   acceptShared({ ...reminder, provider: { ...reminder.provider, mode: 'live' } });
+  acceptConcrete(invoice);
+  acceptConcrete({ ...invoice, provider: { ...invoice.provider, mode: 'live' } });
   // @ts-expect-error SMTP cannot use sandbox mode, even with a widened map.
   acceptShared({ ...welcome, provider: { ...welcome.provider, mode: 'sandbox' } });
   // @ts-expect-error SendGrid still only supports live and sandbox modes.
@@ -78,6 +100,51 @@ function checkTemplateCommands(
   acceptConcrete({ ...welcome, provider: { ...reminder.provider, mode: 'live' } });
   // @ts-expect-error A hosted key still needs SendGrid, not SMTP.
   acceptConcrete({ ...reminder, provider: welcome.provider });
+  // @ts-expect-error The HTML key takes the number inferred from its parser.
+  acceptConcrete({ ...invoice, input: reminder.input });
+  // @ts-expect-error HTML commands need a SendGrid provider, not SMTP.
+  acceptConcrete({ ...invoice, provider: welcome.provider });
+  // @ts-expect-error The HTML definition kind is not a provider ref kind.
+  acceptConcrete({ ...invoice, provider: { ...invoice.provider, kind: 'sendgrid-html' } });
+  // @ts-expect-error SendGrid supports live and sandbox modes for HTML too.
+  acceptConcrete({ ...invoice, provider: { ...invoice.provider, mode: 'preview' } });
+}
+
+function checkSendGridSnapshots(input: email.ProviderSubmission<email.SendGridSnapshot>) {
+  const { snapshot } = input;
+  if (snapshot.contentKind === 'html') {
+    const content: { subject: string; html: string; text?: string } = snapshot;
+    const { text, ...htmlOnly } = snapshot;
+    mailSend.prepare({ ...input, snapshot: htmlOnly });
+    mailSend.prepare({ ...input, snapshot: { ...htmlOnly, text: text ?? 'Invoice' } });
+    // @ts-expect-error Omit text entirely for an HTML-only snapshot.
+    mailSend.prepare({ ...input, snapshot: { ...htmlOnly, text: undefined } });
+    const withTemplateId = { ...htmlOnly, templateId: 'd-0123456789abcdeffedcba9876543210' };
+    // @ts-expect-error A final HTML snapshot cannot have a remote template ID.
+    mailSend.prepare({ ...input, snapshot: withTemplateId });
+    const withData = { ...htmlOnly, data: {} };
+    // @ts-expect-error A final HTML snapshot cannot have dynamic data.
+    mailSend.prepare({ ...input, snapshot: withData });
+    return content;
+  }
+
+  const content: { templateId: string; data: email.JsonObject } = snapshot;
+  const { contentKind: _tag, ...hosted } = snapshot;
+  void _tag;
+  mailSend.prepare({ ...input, snapshot: hosted });
+  const withHtml = { ...hosted, html: '<p>Unexpected</p>' };
+  // @ts-expect-error A hosted snapshot cannot carry a final HTML body.
+  mailSend.prepare({ ...input, snapshot: withHtml });
+  return content;
+}
+
+function rejectSendGridHtmlFields(fields: email.SendGridHtmlPreparedFields) {
+  const withParser = { ...invoiceTemplate, parseData: () => ({}) };
+  // @ts-expect-error Final HTML definitions have no dynamic data parser.
+  email.defineSendGridHtmlTemplate(withParser);
+  const withValues = { ...fields, values: {} };
+  // @ts-expect-error Final HTML preparation does not return dynamic template values.
+  email.defineSendGridHtmlTemplate({ ...invoiceTemplate, prepare: () => withValues });
 }
 
 function createAdmin(store: email.EmailStore): email.EmailAdmin {
@@ -158,6 +225,8 @@ export = {
   createBatch,
   admissionOnly,
   checkTemplateCommands,
+  checkSendGridSnapshots,
+  rejectSendGridHtmlFields,
   createAdmin,
   wrongMode,
   providerResults,

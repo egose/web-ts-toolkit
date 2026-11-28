@@ -1,8 +1,20 @@
+import { randomUUID } from 'node:crypto';
 import type { MongoMemoryReplSet } from 'mongodb-memory-server';
 import type { mongo } from 'mongoose';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
-import { createEmailService, type EmailStore, type OwnerFence } from '../../src';
+import {
+  createEmailRelay,
+  createEmailService,
+  createEmailTemplateRegistry,
+  type EmailStore,
+  type OwnerFence,
+  type PreparedEmailCommand,
+} from '../../src';
+import { DEFAULT_RETENTION_POLICY, DEFAULT_RETRY_POLICY } from '../../src/constants';
+import { expireJob, newJob } from '../../src/internal/job-transitions';
+import { readStoreAdmission } from '../../src/internal/store-codecs';
 import { createMongooseEmailStore } from '../../src/mongoose';
+import { jobBson } from '../../src/stores/mongoose/records';
 import { driveClaimExpiry, V1_EXPIRY_PLAN } from '../conformance/claim-expiry';
 import { capacity } from '../conformance/smtp-capacity-fixture';
 import { A, CALL } from '../conformance/store-fixtures';
@@ -11,11 +23,14 @@ import { lifecycleFences } from '../lifecycle/fences';
 import { atBarrier, createLifecycle, readyQueue, SENDGRID_HOST, templates } from '../lifecycle/fixture';
 import { lifecycleOutcomes } from '../lifecycle/outcomes';
 import { lifecycleScopes } from '../lifecycle/scopes';
+import { lifecycleSendGridHtml } from '../lifecycle/sendgrid-html';
 import { latch } from '../smtp/loopback';
 import { createSmtpTlsFixture } from '../smtp/tls-fixture';
+import { LEGACY_SENDGRID_OUTBOX, remote, remoteCommand } from '../unit/template-fixtures';
 import {
   commandTrace,
   dbOf,
+  DURABLE,
   fixture as mongoFixture,
   intercept,
   JOBS,
@@ -62,6 +77,43 @@ lifecycleOutcomes(fixture);
 lifecycleFences(fixture);
 lifecycleBatches(fixture);
 lifecycleScopes(fixture);
+lifecycleSendGridHtml(fixture);
+
+it('reads and replays a retained legacy SendGrid job through the V1 Mongo adapter', async () => {
+  const f = fixture();
+  const { first, peer } = f.queue;
+  const command: PreparedEmailCommand = JSON.parse(JSON.stringify(LEGACY_SENDGRID_OUTBOX));
+  const { scope, snapshot } = command;
+  const relay = createEmailRelay({ scope, store: peer });
+  await expect(relay.enqueuePrepared(command)).rejects.toMatchObject({ code: 'expired' });
+
+  // Seed a valid V1 row as if the fixed outbox had been admitted and later expired on its original clock.
+  const jobId = randomUUID();
+  const admission = readStoreAdmission(scope, {
+    command,
+    jobId,
+    retry: DEFAULT_RETRY_POLICY,
+    retention: DEFAULT_RETENTION_POLICY,
+  });
+  const queued = newJob(admission, { now: snapshot.preparedAt, revision: randomUUID() });
+  const expired = expireJob(queued, { now: snapshot.expiresAt, revision: randomUUID() });
+  if (expired?.write?.kind !== 'replace') throw new Error('Expected a retained expired job');
+  const row = jobBson(expired.write.next);
+  const rows = dbOf(first).collection<ReturnType<typeof jobBson>>(JOBS);
+  expect((await rows.insertOne(row, { writeConcern: DURABLE })).acknowledged).toBe(true);
+
+  const retained = await f.job(jobId, scope);
+  expect(retained).toMatchObject({ version: 1, jobId, key: command.key, disposition: 'expired', attemptCount: 0 });
+  const prepare = vi.fn(remote.prepare);
+  const registry = createEmailTemplateRegistry({ remote: { ...remote, prepare } });
+  const service = createEmailService({ scope, store: peer, registry });
+  const replay = { status: 'replayed', job: retained };
+  await expect(service.enqueue(remoteCommand)).resolves.toEqual(replay);
+  await expect(service.enqueuePrepared(command)).resolves.toEqual(replay);
+  await expect(relay.enqueuePrepared(command)).resolves.toEqual(replay);
+  expect(prepare).not.toHaveBeenCalled();
+  expect(await rows.findOne({ _id: row._id })).toEqual(row);
+});
 
 it.each(['V1', 'smtp-v2'] as const)(
   '%s signals a full expired Mongo claim window with bounded server work and reaches live mail once',

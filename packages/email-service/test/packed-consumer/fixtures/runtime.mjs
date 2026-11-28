@@ -21,6 +21,7 @@ const expectedExports = {
     'createMemoryEmailStore',
     'createSmtpAcceptanceResult',
     'defineLocalTemplate',
+    'defineSendGridHtmlTemplate',
     'defineSendGridTemplate',
   ],
   smtp: ['createSmtpProvider'],

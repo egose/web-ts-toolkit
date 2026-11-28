@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  createEmailRelay,
   createEmailService,
   createEmailTemplateRegistry,
   createMemoryEmailStore,
@@ -13,6 +14,7 @@ import { accepted, applied, CALL, claim, finishClaim, finishData } from '../conf
 import {
   command,
   deferred,
+  LEGACY_SENDGRID_OUTBOX,
   local,
   ManualClock,
   NOW,
@@ -334,6 +336,33 @@ describe('scope-bound email admission', () => {
 });
 
 describe('staged and injected DTO boundaries', () => {
+  it('admits and replays a legacy SendGrid outbox with its original V1 hashes and untagged snapshot', async () => {
+    const { clock, registry, scope, store } = await fixture();
+    const outbox = JSON.stringify(LEGACY_SENDGRID_OUTBOX);
+    const read = (): PreparedEmailCommand => JSON.parse(outbox);
+    expect(await registry.prepare(scope, remoteCommand)).toEqual(LEGACY_SENDGRID_OUTBOX);
+
+    const relay = createEmailRelay({ scope, store });
+    const { status, job } = await relay.enqueuePrepared(read());
+    expect(status).toBe('enqueued');
+    expect(await store.findAdmission(scope, job.key, CALL)).toEqual({
+      fingerprint: LEGACY_SENDGRID_OUTBOX.fingerprint,
+      job,
+    });
+    const claimed = await claim(store, scope);
+    expect(claimed.snapshot).toEqual(LEGACY_SENDGRID_OUTBOX.snapshot);
+    expect(claimed.snapshot).not.toHaveProperty('contentKind');
+    expect(await store.cancel(scope, job.jobId, CALL)).toMatchObject({ status: 'cancelled' });
+
+    clock.wall = LEGACY_SENDGRID_OUTBOX.snapshot.expiresAt;
+    const retained = await store.findJob(scope, job.jobId, CALL);
+    expect(retained).toMatchObject({ state: 'terminal', disposition: 'cancelled', attemptCount: 1 });
+    const replay = { status: 'replayed', job: retained };
+    const service = createEmailService({ scope, store, registry });
+    await expect(service.enqueue(remoteCommand)).resolves.toEqual(replay);
+    await expect(relay.enqueuePrepared(read())).resolves.toEqual(replay);
+  });
+
   it('copies an outbox value before lookup and relays its exact snapshot without any registry call', async () => {
     const { clock, registry, scope, store } = await fixture();
     const stage = await registry.prepare(scope, { ...remoteCommand, scheduleAt: NOW + 10 });

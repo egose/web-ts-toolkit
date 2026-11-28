@@ -37,6 +37,20 @@ export type PreparedFields<D extends JsonObject> = Partial<EmailEnvelope> & {
   correlation?: Correlation;
 };
 
+/** Host-rendered SendGrid content with the usual envelope and delivery fields. */
+export type SendGridHtmlPreparedFields = Omit<PreparedFields<JsonObject>, 'values'> & {
+  /** Nonblank, header-safe subject, at most 512 UTF-8 bytes. */
+  subject: string;
+  /** Final, nonempty HTML, at most 512 KiB in UTF-8. */
+  html: string;
+  /** Omit for HTML-only mail; when supplied, nonempty and at most 256 KiB in UTF-8. */
+  text?: string;
+  values?: never;
+  templateId?: never;
+  data?: never;
+  contentKind?: never;
+};
+
 /** Trusted, explicitly configured content. Do not derive file paths from command input. */
 export type LocalSource =
   | { kind: 'inline'; content: string }
@@ -66,23 +80,40 @@ export type SendGridTemplateConfig = { kind: 'sendgrid'; templateId: string };
 export type LocalTemplate<I, D extends JsonObject> = TemplateDefinition<I, D> & LocalTemplateConfig;
 export type SendGridTemplate<I, D extends JsonObject> = TemplateDefinition<I, D> & SendGridTemplateConfig;
 
+/** A SendGrid definition that supplies final HTML instead of using a hosted template. */
+export type SendGridHtmlTemplate<I> = Omit<TemplateDefinition<I, JsonObject>, 'parseData' | 'prepare'> & {
+  kind: 'sendgrid-html';
+  templateId?: never;
+  parseData?: never;
+  subject?: never;
+  html?: never;
+  text?: never;
+  /** May run again after a crash or overlapping admission misses; keep side effects idempotent. */
+  prepare: (input: NoInfer<I>, context: PrepareContext) => Awaitable<SendGridHtmlPreparedFields>;
+};
+
 // `never` lets each concrete preparer accept its own parsed input. It is not the public command input.
-export type TemplateMap = Readonly<
-  Record<
-    string,
-    Omit<TemplateDefinition<never, JsonObject>, 'parseInput'> & {
-      parseInput: (input: unknown) => unknown;
-    } & (LocalTemplateConfig | SendGridTemplateConfig)
-  >
->;
+type TemplateMapEntry = { parseInput: (input: unknown) => unknown } & (
+  | (Omit<TemplateDefinition<never, JsonObject>, 'parseInput'> & (LocalTemplateConfig | SendGridTemplateConfig))
+  | Omit<SendGridHtmlTemplate<never>, 'parseInput'>
+);
+
+export type TemplateMap = Readonly<Record<string, TemplateMapEntry>>;
+
+type CheckedDefinition<T extends TemplateMapEntry> = TemplateMapEntry extends T
+  ? T // A widened entry has already erased its concrete parser and preparer types.
+  : T extends { parseData: (data: unknown) => infer D extends JsonObject }
+    ? TemplateDefinition<ReturnType<T['parseInput']>, D>
+    : SendGridHtmlTemplate<ReturnType<T['parseInput']>>;
 
 export type TemplateDefinitions<T extends TemplateMap> = T & {
-  [K in keyof T]: TemplateDefinition<ReturnType<T[K]['parseInput']>, ReturnType<T[K]['parseData']>>;
+  [K in keyof T]: CheckedDefinition<T[K]>;
 };
 
 type ProviderByTemplateKind = {
   handlebars: Extract<ProviderRef, { kind: 'smtp' }>;
   sendgrid: Extract<ProviderRef, { kind: 'sendgrid' }>;
+  'sendgrid-html': Extract<ProviderRef, { kind: 'sendgrid' }>;
 };
 
 /**

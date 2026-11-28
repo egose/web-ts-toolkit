@@ -1,6 +1,11 @@
 export { EmailError } from './errors';
 export type { EmailErrorCode } from './errors';
-export { createEmailTemplateRegistry, defineLocalTemplate, defineSendGridTemplate } from './templates/registry';
+export {
+  createEmailTemplateRegistry,
+  defineLocalTemplate,
+  defineSendGridHtmlTemplate,
+  defineSendGridTemplate,
+} from './templates/registry';
 export { createEmailRelay, createEmailService } from './service';
 export { createEmailWorker } from './worker';
 export { createEmailBatchAdmission, createEmailBatchService } from './batch';
@@ -40,6 +45,8 @@ export type {
   LocalTemplateConfig,
   PrepareContext,
   PreparedFields,
+  SendGridHtmlPreparedFields,
+  SendGridHtmlTemplate,
   SendGridTemplate,
   SendGridTemplateConfig,
   TemplateCommand,

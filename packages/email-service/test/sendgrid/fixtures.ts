@@ -28,10 +28,10 @@ export function attachment(bytes: Uint8Array, filename = 'packet.bin', contentTy
   };
 }
 
-export function submission(
-  settings: Partial<SendGridSnapshot> = {},
-  attachments: ProviderSubmission<SendGridSnapshot>['attachments'] = [],
-): ProviderSubmission<SendGridSnapshot> {
+type HostedSnapshot = Exclude<SendGridSnapshot, { contentKind: 'html' }>;
+type HtmlSnapshot = Extract<SendGridSnapshot, { contentKind: 'html' }>;
+
+function submissionBase(attachments: ProviderSubmission<SendGridSnapshot>['attachments']) {
   return {
     jobId: randomUUID(),
     attemptId: randomUUID(),
@@ -46,17 +46,33 @@ export function submission(
         cc: [],
         bcc: [],
       },
-      templateId: TEMPLATE_ID,
-      data: { name: 'Example' },
       preparedAt: 10_000,
       expiresAt: 20_000,
       priority: 0,
       attachments: attachments.map(({ ref }) => ref),
       correlation: { trace: 'not-sent-to-provider' },
-      ...settings,
-    },
+    } as const,
     attachments,
   };
+}
+
+export function submission(
+  settings: Partial<HostedSnapshot> = {},
+  attachments: ProviderSubmission<HostedSnapshot>['attachments'] = [],
+): ProviderSubmission<HostedSnapshot> {
+  const input = submissionBase(attachments);
+  return {
+    ...input,
+    snapshot: { ...input.snapshot, templateId: TEMPLATE_ID, data: { name: 'Example' }, ...settings },
+  };
+}
+
+export function htmlSubmission(
+  settings: Pick<HtmlSnapshot, 'subject' | 'html'> & Partial<HtmlSnapshot>,
+  attachments: ProviderSubmission<HtmlSnapshot>['attachments'] = [],
+): ProviderSubmission<HtmlSnapshot> {
+  const input = submissionBase(attachments);
+  return { ...input, snapshot: { ...input.snapshot, ...settings, contentKind: 'html' } };
 }
 
 export function call(timeoutMs = 3_000, signal: AbortSignal = new AbortController().signal): ProviderCall {
