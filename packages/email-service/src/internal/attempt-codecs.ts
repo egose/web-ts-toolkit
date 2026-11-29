@@ -15,11 +15,12 @@ import { encodeEvidence, sha256 } from './canonical-json';
 import { MAX_SMTP_RECIPIENTS, recipientLimit, type CapacityContext } from './smtp-capacity';
 import { integer, invalid, readArray, readRecord, unixMs, uuidV4 } from './validation';
 
+type ProviderOrigin = ProviderRef['kind'] | 'provider';
 type Evidence = readonly [
   AttemptResult['outcome'],
   AttemptResult['retry'],
   readonly AttemptResult['stage'][],
-  'pre' | 'smtp' | 'sendgrid' | 'provider' | 'launch' | 'recovery' | 'cancel',
+  ProviderOrigin | 'pre' | 'launch' | 'recovery' | 'cancel',
 ];
 const smtpStages = ['connect', 'tls', 'auth', 'envelope', 'data'] as const;
 const providerStages = [...smtpStages, 'http'] as const;
@@ -32,6 +33,9 @@ const evidence = Object.freeze({
   sendgrid_validated: ['validated', 'never', ['http'], 'sendgrid'],
   sendgrid_throttled: ['rejected', 'safe_transient', ['http'], 'sendgrid'],
   sendgrid_rejected: ['rejected', 'never', ['http'], 'sendgrid'],
+  ses_accepted: ['accepted', 'never', ['http'], 'ses'],
+  ses_throttled: ['rejected', 'safe_transient', ['http'], 'ses'],
+  ses_rejected: ['rejected', 'never', ['http'], 'ses'],
   not_transmitted: ['unsubmitted', 'safe_transient', providerStages, 'provider'],
   provider_configuration: ['unsubmitted', 'never', providerStages, 'provider'],
   transport_uncertain: ['unknown', 'never', providerStages, 'provider'],
@@ -60,7 +64,7 @@ type RuntimeProviderTuple = {
     infer Outcome,
     infer Retry,
     readonly (infer Stage)[],
-    'smtp' | 'sendgrid' | 'provider',
+    ProviderOrigin,
   ]
     ? { readonly reason: Reason; readonly outcome: Outcome; readonly retry: Retry; readonly stage: Stage }
     : never;
@@ -75,6 +79,10 @@ export type ProviderEvidenceMatches = Assert<
     ? true
     : false
 >;
+
+function isProviderOrigin(origin: Evidence[3]): origin is ProviderOrigin {
+  return origin === 'smtp' || origin === 'sendgrid' || origin === 'ses' || origin === 'provider';
+}
 
 export function readAttemptReason(value: unknown, code: EmailErrorCode): AttemptReason {
   if (typeof value !== 'string' || !Object.hasOwn(evidence, value)) invalid(code);
@@ -192,7 +200,7 @@ export function uncertainProviderResult(
 }
 
 function readHint(input: unknown, reason: AttemptReason, code: EmailErrorCode): RetryHint {
-  if (reason !== 'rate_deferred' && reason !== 'sendgrid_throttled') invalid(code);
+  if (reason !== 'rate_deferred' && reason !== 'sendgrid_throttled' && reason !== 'ses_throttled') invalid(code);
   const raw = readRecord(input, [], ['delayMs', 'notBefore'], code);
   const hasDelay = Object.hasOwn(raw, 'delayMs');
   const hasFloor = Object.hasOwn(raw, 'notBefore');
@@ -208,6 +216,11 @@ function readHint(input: unknown, reason: AttemptReason, code: EmailErrorCode): 
       : {}),
     ...(hasFloor ? { notBefore: unixMs(raw.notBefore, code) } : {}),
   });
+}
+
+/** Only already-normalized opaque identifiers may enter durable evidence. */
+export function isProviderMessageId(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9._=-]*$/.test(value);
 }
 
 /**
@@ -231,7 +244,7 @@ export function readAttemptResult(
   // Return an allowlisted value, not the caller's raw value.
   const stage = stages.find((value) => value === raw.stage);
   if (raw.outcome !== outcome || raw.retry !== retry || !stage) invalid(code);
-  if (capacity && (origin === 'sendgrid' || stage === 'http')) invalid(code);
+  if (capacity && stage === 'http') invalid(code);
   const hasHint = Object.hasOwn(raw, 'retryHint');
   if ((projected && hasHint) || (!projected && reason === 'rate_deferred' && !hasHint)) invalid(code);
 
@@ -259,13 +272,11 @@ export function readAttemptResult(
   const { messageId, providerMessageId } = raw;
   if (hasMessageId && (!smtpSuccess || typeof messageId !== 'string' || messageId.length !== 52)) invalid(code);
   const hasProviderId = Object.hasOwn(raw, 'providerMessageId');
-  if (
-    hasProviderId &&
-    (reason !== 'sendgrid_accepted' ||
-      typeof providerMessageId !== 'string' ||
-      providerMessageId.length > 128 ||
-      !/^[A-Za-z0-9][A-Za-z0-9._=-]{0,127}$/.test(providerMessageId))
-  ) {
+  if (hasProviderId) {
+    if ((reason !== 'sendgrid_accepted' && reason !== 'ses_accepted') || !isProviderMessageId(providerMessageId)) {
+      invalid(code);
+    }
+  } else if (reason === 'ses_accepted') {
     invalid(code);
   }
   const result = Object.freeze({
@@ -294,10 +305,7 @@ export function assertEvidencePhase(
     if (origin === 'recovery' && (reason === 'post_handoff_lease_expired') === (phase === 'handed_off')) return;
     if (origin === 'cancel' && phase === 'pre_handoff') return;
   }
-  const allowed =
-    phase === 'pre_handoff'
-      ? origin === 'pre'
-      : origin === 'smtp' || origin === 'sendgrid' || origin === 'provider' || origin === 'launch';
+  const allowed = phase === 'pre_handoff' ? origin === 'pre' : isProviderOrigin(origin) || origin === 'launch';
   if (!allowed) invalid(code);
 }
 
@@ -311,11 +319,10 @@ export function assertEvidenceContext(
   const { reason, stage, recipients, messageId } = result;
   const origin = evidence[reason][3];
   if (
-    (origin === 'smtp' && provider.kind !== 'smtp') ||
-    (origin === 'sendgrid' && provider.kind !== 'sendgrid') ||
+    (isProviderOrigin(origin) && origin !== 'provider' && origin !== provider.kind) ||
     (origin === 'provider' &&
       (provider.kind === 'smtp' ? stage === 'http' : stage !== 'http' && stage !== 'connect' && stage !== 'tls')) ||
-    (reason === 'sendgrid_accepted' && provider.mode !== 'live') ||
+    ((reason === 'sendgrid_accepted' || origin === 'ses') && provider.mode !== 'live') ||
     (reason === 'sendgrid_validated' && provider.mode !== 'sandbox') ||
     (messageId !== undefined && messageId !== smtpMessageId(attemptId))
   ) {
@@ -345,7 +352,7 @@ export function readProviderResult(
   const code = 'invalid_command';
   const result = readAttemptResult(input, code, false, capacity);
   const origin = evidence[result.reason][3];
-  if (origin !== 'smtp' && origin !== 'sendgrid' && origin !== 'provider') invalid(code);
+  if (!isProviderOrigin(origin)) invalid(code);
   assertEvidenceContext(result, provider, attemptId, recipientCounts(envelope), code);
   return result as ProviderResult;
 }

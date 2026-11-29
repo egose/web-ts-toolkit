@@ -9,6 +9,7 @@
     "handlebars",
     "smtp",
     "sendgrid",
+    "ses",
     "queue"
   ],
   "type": "commonjs",
@@ -46,6 +47,16 @@
       "import": "./dist/sendgrid.mjs",
       "require": "./dist/sendgrid.js",
       "default": "./dist/sendgrid.js"
+    },
+    "./ses": {
+      "types": {
+        "import": "./dist/ses.d.mts",
+        "require": "./dist/ses.d.ts",
+        "default": "./dist/ses.d.ts"
+      },
+      "import": "./dist/ses.mjs",
+      "require": "./dist/ses.js",
+      "default": "./dist/ses.js"
     },
     "./mongoose": {
       "types": {
@@ -107,6 +118,7 @@
     "test:lifecycle": "vitest run --config vitest.lifecycle.config.mts",
     "test:smtp": "vitest run --config vitest.smtp.config.mts",
     "test:sendgrid": "vitest run --config vitest.sendgrid.config.mts",
+    "test:ses": "vitest run --config vitest.ses.config.mts",
     "test:mongodb": "vitest run --config vitest.mongodb.config.mts",
     "test:s3": "node test/s3/run.mjs",
     "test:azure": "node test/azure/run.mjs",
@@ -122,12 +134,16 @@
   },
   "peerDependencies": {
     "@aws-sdk/client-s3": ">=3.1167.0 <4",
+    "@aws-sdk/client-sesv2": ">=3.1167.0 <4",
     "@azure/storage-blob": ">=12.34.0 <13",
     "mongoose": ">=9.12.2 <10",
     "nodemailer": ">=10.6.0 <11"
   },
   "peerDependenciesMeta": {
     "@aws-sdk/client-s3": {
+      "optional": true
+    },
+    "@aws-sdk/client-sesv2": {
       "optional": true
     },
     "@azure/storage-blob": {
@@ -145,6 +161,7 @@
   },
   "devDependencies": {
     "@aws-sdk/client-s3": "3.1167.0",
+    "@aws-sdk/client-sesv2": "3.1167.0",
     "@azure/storage-blob": "12.34.0",
     "azurite": "3.38.0",
     "mongoose": "9.12.2",

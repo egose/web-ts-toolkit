@@ -18,9 +18,11 @@ import {
   GITIGNORE_FILE,
   GITIGNORE_STAGING_ALIAS,
   PUBLISH_TEMPLATE_POLICY,
+  WORKSPACE_CONFIG_FILE,
   isPrivateDotenvPath,
   isTemplatePathExcluded,
   normalizeTemplatePath,
+  stampReleaseVersion,
 } from '../src/shared/template-policy';
 
 export {
@@ -409,7 +411,14 @@ export function stageTemplate(options: StageTemplateOptions): void {
       if (!sourceManifest.includes('{{VERSION}}')) {
         throw new Error('Template package.json must contain the {{VERSION}} release placeholder.');
       }
-      writeFileSync(manifestPath, sourceManifest.replaceAll('{{VERSION}}', options.releaseVersion));
+      writeFileSync(manifestPath, stampReleaseVersion(sourceManifest, options.releaseVersion));
+
+      const workspaceConfigPath = resolve(temporaryTarget, WORKSPACE_CONFIG_FILE);
+      if (existsSync(workspaceConfigPath)) {
+        const workspaceConfig = readFileSync(workspaceConfigPath, 'utf8');
+        writeFileSync(workspaceConfigPath, stampReleaseVersion(workspaceConfig, options.releaseVersion));
+      }
+
       rmSync(resolve(temporaryTarget, GENERATED_LOCKFILE), { force: true });
       (options.generateLockfile ?? generateLockfile)(temporaryTarget);
 
@@ -515,8 +524,8 @@ function collectSourceFiles(dir: string, rootDir: string, files: Map<string, Buf
       const outputPath = relativePath === GITIGNORE_FILE ? GITIGNORE_STAGING_ALIAS : relativePath;
       if (relativePath === GENERATED_LOCKFILE) return;
       let content = readFileSync(path);
-      if (relativePath === 'package.json') {
-        content = Buffer.from(content.toString('utf8').replaceAll('{{VERSION}}', releaseVersion));
+      if (relativePath === 'package.json' || relativePath === WORKSPACE_CONFIG_FILE) {
+        content = Buffer.from(stampReleaseVersion(content.toString('utf8'), releaseVersion));
       }
       files.set(outputPath, content);
     } else {

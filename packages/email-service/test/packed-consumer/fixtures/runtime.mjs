@@ -23,9 +23,11 @@ const expectedExports = {
     'defineLocalTemplate',
     'defineSendGridHtmlTemplate',
     'defineSendGridTemplate',
+    'defineSesHtmlTemplate',
   ],
   smtp: ['createSmtpProvider'],
   sendgrid: ['createSendGridProvider'],
+  ses: ['createSesProvider'],
   mongoose: ['createMongooseEmailStore'],
   attachments: ['checkManagedAttachmentRetention'],
   'attachments/mongoose': ['createMongooseAttachmentStore'],
@@ -34,6 +36,7 @@ const expectedExports = {
 };
 const runtimePeer = {
   smtp: 'nodemailer',
+  ses: '@aws-sdk/client-sesv2',
   'attachments/s3': '@aws-sdk/client-s3',
   'attachments/azure': '@azure/storage-blob',
 };
@@ -46,6 +49,8 @@ for (const peer of ['mongoose', ...Object.values(runtimePeer)]) {
 for (const subpath of [
   'index.js',
   'dist/index.js',
+  'ses.js',
+  'dist/ses.mjs',
   'attachments-s3.js',
   'dist/attachments-azure.mjs',
   'attachments/store',

@@ -166,6 +166,10 @@ describe('scaffold target safety', () => {
   it('replaces a target transactionally and cleans sibling staging paths', async () => {
     await withTestWorkspace(async (workspace) => {
       writeTemplate(workspace.source);
+      writeFileSync(
+        join(workspace.source, 'pnpm-workspace.yaml'),
+        "minimumReleaseAgeExclude:\n  - 'demo@{{VERSION}}'\n",
+      );
       writeFileSync(join(workspace.target, 'obsolete.txt'), 'remove me');
 
       await expect(
@@ -182,6 +186,9 @@ describe('scaffold target safety', () => {
         name: 'new-app',
         version: '1.2.3',
       });
+      expect(readFileSync(join(workspace.target, 'pnpm-workspace.yaml'), 'utf8')).toBe(
+        "minimumReleaseAgeExclude:\n  - 'demo@1.2.3'\n",
+      );
       expect(entriesBeside(workspace.target)).toEqual([]);
     });
   });

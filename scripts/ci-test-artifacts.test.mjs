@@ -196,6 +196,7 @@ test('actual pnpm-discovered output contract includes exactly 32 roots, six buil
       'index',
       'smtp',
       'sendgrid',
+      'ses',
       'mongoose',
       'attachments',
       'attachments-mongoose',

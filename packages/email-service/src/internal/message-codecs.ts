@@ -8,6 +8,7 @@ import type {
   EmailSnapshot,
   Mailbox,
   ProviderRef,
+  SesEnvelope,
   TemplateIdentity,
   UnixMs,
 } from '../contracts/message';
@@ -45,7 +46,7 @@ const MIME_TYPE = /^[-a-z0-9!#$%&'*+.^_`{|}~]+\/[-a-z0-9!#$%&'*+.^_`{|}~]+$/;
 export function validateProviderRef(input: unknown, code: EmailErrorCode = SNAPSHOT): ProviderRef {
   const { kind, key, mode } = readRecord(input, ['kind', 'key', 'mode'], [], code);
   const profile = identifier(key, code);
-  if (kind === 'smtp' && mode === 'live') return Object.freeze({ kind, key: profile, mode });
+  if ((kind === 'smtp' || kind === 'ses') && mode === 'live') return Object.freeze({ kind, key: profile, mode });
   if (kind === 'sendgrid' && (mode === 'live' || mode === 'sandbox')) {
     return Object.freeze({ kind, key: profile, mode });
   }
@@ -62,8 +63,8 @@ export function sendGridTemplateId(input: unknown, code: EmailErrorCode = SNAPSH
   return input;
 }
 
-export function validateMailbox(input: unknown, code: EmailErrorCode = SNAPSHOT): Mailbox {
-  const mailbox = readRecord(input, ['address'], ['name'], code);
+export function validateMailbox(input: unknown, code: EmailErrorCode = SNAPSHOT, addressOnly = false): Mailbox {
+  const mailbox = readRecord(input, ['address'], addressOnly ? [] : ['name'], code);
   const address = headerString(mailbox.address, L.addressBytes, code);
   const at = address.indexOf('@');
   const local = address.slice(0, at);
@@ -85,6 +86,18 @@ export function validateMailbox(input: unknown, code: EmailErrorCode = SNAPSHOT)
 
 export function validateEnvelope(
   input: unknown,
+  kind: 'ses',
+  code?: EmailErrorCode,
+  capacity?: CapacityContext,
+): SesEnvelope;
+export function validateEnvelope(
+  input: unknown,
+  kind: ProviderRef['kind'],
+  code?: EmailErrorCode,
+  capacity?: CapacityContext,
+): EmailEnvelope;
+export function validateEnvelope(
+  input: unknown,
   kind: ProviderRef['kind'],
   code: EmailErrorCode = SNAPSHOT,
   capacity?: CapacityContext,
@@ -92,14 +105,15 @@ export function validateEnvelope(
   const limit = recipientLimit(capacity);
   const envelope = readRecord(input, ['from', 'to', 'cc', 'bcc'], ['replyTo'], code);
   const seen = new Set<string>();
+  const readMailbox = (raw: unknown) => validateMailbox(raw, code, kind === 'ses');
   const recipient = (raw: unknown) => {
-    const mailbox = validateMailbox(raw, code);
+    const mailbox = readMailbox(raw);
     const address = mailbox.address.toLowerCase();
     if (seen.has(address)) invalid(code);
     seen.add(address);
     return mailbox;
   };
-  const from = validateMailbox(envelope.from, code);
+  const from = readMailbox(envelope.from);
   const to = readArray(envelope.to, limit, code, recipient);
   const cc = readArray(envelope.cc, limit - to.length, code, recipient);
   const bcc = readArray(envelope.bcc, limit - to.length - cc.length, code, recipient);
@@ -109,7 +123,7 @@ export function validateEnvelope(
     to,
     cc,
     bcc,
-    ...(Object.hasOwn(envelope, 'replyTo') ? { replyTo: validateMailbox(envelope.replyTo, code) } : {}),
+    ...(Object.hasOwn(envelope, 'replyTo') ? { replyTo: readMailbox(envelope.replyTo) } : {}),
   });
 }
 
@@ -213,12 +227,11 @@ export function validateSmtpContent(input: unknown, code: EmailErrorCode = SNAPS
   );
 }
 
-/** Check the final HTML content fields shared by preparation and snapshot decoding. */
-export function validateSendGridHtmlContent(
-  input: unknown,
+/** Check the final HTML fields of a record already checked for own data properties. */
+export function validateFinalHtmlContent(
+  content: Partial<Record<'subject' | 'html' | 'text', unknown>>,
   code: EmailErrorCode = SNAPSHOT,
 ): Readonly<{ subject: string; html: string; text?: string }> {
-  const content = readRecord(input, ['subject', 'html'], ['text'], code);
   const subject = validateSubject(content.subject, code);
   const html = utf8String(content.html, L.htmlBytes, code);
   const text = Object.hasOwn(content, 'text') ? utf8String(content.text, L.textBytes, code) : undefined;
@@ -274,16 +287,17 @@ function readSnapshot(input: unknown, capacity?: CapacityContext): EmailSnapshot
     ['subject', 'html', 'text', 'templateId', 'data', 'smtpCapacity', 'contentKind'],
     SNAPSHOT,
   );
-  if (dto.version !== EMAIL_FORMAT_VERSION || (dto.kind !== 'smtp' && dto.kind !== 'sendgrid')) invalid(SNAPSHOT);
+  if (dto.version !== EMAIL_FORMAT_VERSION || (dto.kind !== 'smtp' && dto.kind !== 'sendgrid' && dto.kind !== 'ses')) {
+    invalid(SNAPSHOT);
+  }
   assertCapacityTag(dto, capacity, SNAPSHOT);
   const provider = validateProviderRef(dto.provider);
   if (provider.kind !== dto.kind) invalid('provider_mismatch');
   assertCapacityProvider(provider, capacity, 'provider_mismatch');
   const preparedAt = unixMs(dto.preparedAt, SNAPSHOT);
-  const common = {
+  const base = {
     version: EMAIL_FORMAT_VERSION,
     template: validateTemplateIdentity(dto.template),
-    envelope: validateEnvelope(dto.envelope, provider.kind, SNAPSHOT, capacity),
     preparedAt,
     expiresAt: validateExpiry(dto.expiresAt, preparedAt, null),
     priority: integer(dto.priority, PRIORITY.min, PRIORITY.max, SNAPSHOT),
@@ -291,6 +305,12 @@ function readSnapshot(input: unknown, capacity?: CapacityContext): EmailSnapshot
     correlation: validateCorrelation(dto.correlation),
   } as const;
   const hasHostedFields = Object.hasOwn(dto, 'templateId') || Object.hasOwn(dto, 'data');
+  if (provider.kind === 'ses') {
+    if (hasHostedFields || Object.hasOwn(dto, 'contentKind')) invalid(SNAPSHOT);
+    const envelope = validateEnvelope(dto.envelope, provider.kind, SNAPSHOT, capacity);
+    return Object.freeze({ ...base, envelope, kind: provider.kind, provider, ...validateFinalHtmlContent(dto) });
+  }
+  const common = { ...base, envelope: validateEnvelope(dto.envelope, provider.kind, SNAPSHOT, capacity) } as const;
   if (provider.kind === 'smtp') {
     if (hasHostedFields || Object.hasOwn(dto, 'contentKind')) invalid(SNAPSHOT);
     const content = validateSmtpContent({
@@ -302,11 +322,7 @@ function readSnapshot(input: unknown, capacity?: CapacityContext): EmailSnapshot
   }
   if (Object.hasOwn(dto, 'contentKind')) {
     if (dto.contentKind !== 'html' || hasHostedFields) invalid(SNAPSHOT);
-    const content = validateSendGridHtmlContent({
-      subject: dto.subject,
-      html: dto.html,
-      ...(Object.hasOwn(dto, 'text') ? { text: dto.text } : {}),
-    });
+    const content = validateFinalHtmlContent(dto);
     return Object.freeze({ ...common, kind: provider.kind, provider, contentKind: dto.contentKind, ...content });
   }
   if (Object.hasOwn(dto, 'subject') || Object.hasOwn(dto, 'html') || Object.hasOwn(dto, 'text')) invalid(SNAPSHOT);

@@ -21,18 +21,22 @@ export type JsonObject = { readonly [key: string]: JsonValue };
 export type Correlation = Readonly<Record<string, string>>;
 
 export type Mailbox = { readonly address: string; readonly name?: string };
-/** Preserve recipient grouping and order; SMTP, unlike SendGrid, can use only Cc/Bcc. */
-export type EmailEnvelope = {
-  readonly from: Mailbox;
-  readonly to: readonly Mailbox[];
-  readonly cc: readonly Mailbox[];
-  readonly bcc: readonly Mailbox[];
-  readonly replyTo?: Mailbox;
+type EnvelopeFields<M extends Mailbox> = {
+  readonly from: M;
+  readonly to: readonly M[];
+  readonly cc: readonly M[];
+  readonly bcc: readonly M[];
+  readonly replyTo?: M;
 };
+
+/** Preserve recipient grouping and order. SendGrid requires To; SMTP and SES can use only Cc or Bcc. */
+export type EmailEnvelope = EnvelopeFields<Mailbox>;
+export type SesEnvelope = EnvelopeFields<Mailbox & { readonly name?: never }>;
 
 export type ProviderRef =
   | { readonly kind: 'smtp'; readonly key: string; readonly mode: 'live' }
-  | { readonly kind: 'sendgrid'; readonly key: string; readonly mode: 'live' | 'sandbox' };
+  | { readonly kind: 'sendgrid'; readonly key: string; readonly mode: 'live' | 'sandbox' }
+  | { readonly kind: 'ses'; readonly key: string; readonly mode: 'live' };
 
 export type EmailAdmissionKey =
   | { readonly kind: 'single'; readonly idempotencyKey: string }
@@ -68,7 +72,6 @@ export type ResolvedAttachment = { readonly ref: Readonly<AttachmentRef>; readon
 type SnapshotFields = {
   readonly version: 1;
   readonly template: TemplateIdentity;
-  readonly envelope: EmailEnvelope;
   readonly preparedAt: UnixMs;
   readonly expiresAt: UnixMs;
   readonly priority: number;
@@ -100,6 +103,7 @@ export type EmailSnapshot = SnapshotFields &
     | {
         readonly kind: 'smtp';
         readonly provider: Extract<ProviderRef, { kind: 'smtp' }>;
+        readonly envelope: EmailEnvelope;
         readonly smtpCapacity?: SmtpCapacity;
         readonly contentKind?: never;
         readonly subject: string;
@@ -109,8 +113,21 @@ export type EmailSnapshot = SnapshotFields &
     | ({
         readonly kind: 'sendgrid';
         readonly provider: Extract<ProviderRef, { kind: 'sendgrid' }>;
+        readonly envelope: EmailEnvelope;
         readonly smtpCapacity?: never;
       } & SendGridContent)
+    | {
+        readonly kind: 'ses';
+        readonly provider: Extract<ProviderRef, { kind: 'ses' }>;
+        readonly envelope: SesEnvelope;
+        readonly smtpCapacity?: never;
+        readonly contentKind?: never;
+        readonly templateId?: never;
+        readonly data?: never;
+        readonly subject: string;
+        readonly html: string;
+        readonly text?: string;
+      }
   );
 
 /** Versioned, sensitive outbox value. Store it with the host's business write, then relay it unchanged. */

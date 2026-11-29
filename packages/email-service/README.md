@@ -1,7 +1,8 @@
 # `@web-ts-toolkit/email-service`
 
 Typed email preparation, queue admission and bounded submission for Node.js 24 or later. Render local Handlebars
-content for SMTP, or prepare SendGrid mail using a hosted dynamic template or your application's finished HTML.
+content for SMTP, use a hosted SendGrid dynamic template, or send your application's finished HTML through
+SendGrid or Amazon SES.
 Preparation alone does not enqueue, and admission never sends mail.
 
 ## Quickstart: enqueue and inspect a synthetic submission
@@ -100,6 +101,7 @@ separate processes using the same backing queue and authorized scope, with the s
 | Local Handlebars → SMTP | Root `defineLocalTemplate`; `/smtp` `createSmtpProvider` needs Nodemailer `>=10.6.0 <11` at runtime | Verified TLS, live only. 50 total To/Cc/Bcc by default; [opt in](#opt-in-to-larger-smtp-envelopes) for 51–1,000. |
 | Hosted SendGrid → HTTPS | Root `defineSendGridTemplate`; `/sendgrid` `createSendGridProvider`, no SDK or peer | Mail Send live or sandbox, V1 queue only. Freezes the template ID and data, not the active remote template version. |
 | [App-supplied HTML → SendGrid HTTPS](#prepare-app-supplied-html-for-sendgrid) | Root `defineSendGridHtmlTemplate`; same `/sendgrid` `createSendGridProvider` | Mail Send live or sandbox, V1 queue only. Freezes the subject, HTML and optional plain text. |
+| [App-supplied HTML → Amazon SES HTTPS](#prepare-app-supplied-html-for-amazon-ses) | Root `defineSesHtmlTemplate`; `/ses` `createSesProvider` needs `@aws-sdk/client-sesv2` `>=3.1167.0 <4` | Regional SES API v2, live only. V1 memory or [opt-in Mongo pair](#use-a-separate-mongodb-pair-for-ses). |
 | Memory queue | Root `createMemoryEmailStore`, no optional peer | Single instance, one process, non-durable. V1 defaults to 256 total jobs across scopes; no eviction to make room. |
 | Durable MongoDB queue | `/mongoose` `createMongooseEmailStore`, caller-owned Mongoose `>=9.12.2 <10` connection | Writable MongoDB 8.x WiredTiger replica set with journaled majority; [topology and catalog privileges](#durable-store-with-mongoose) and private collection read/write access. |
 | Project-owned attachments (default) | Root `AttachmentRef` and `AttachmentResolver`, no optional peer | Supply immutable, versioned refs; your project owns the bytes and their retention. |
@@ -201,8 +203,8 @@ const prepared = await registry.prepare('example-app', welcomeCommand);
 The snapshot has a plain-text subject and escaped HTML. `prepare` does not admit a job.
 
 Use `satisfies TemplateMap` instead of annotating the definitions as `TemplateMap`. This keeps literal keys and their
-input and provider types for the registry, service and batch. A widened `TemplateCommand<TemplateMap>` accepts either
-provider, but cannot check keys or inputs against a specific registry.
+input and provider types for the registry, service and batch. A widened `TemplateCommand<TemplateMap>` accepts any
+valid `ProviderRef`, but cannot check keys or inputs against a specific registry.
 
 `parseInput` synchronously validates the command's declared input shape at runtime. Its return type is the type callers
 must supply as `command.input`. Normalize prepared values in `prepare` (here, `name.trim()`), rather than using
@@ -312,6 +314,65 @@ const stagedReceipt = await registry.prepare('example-app', {
   Envelope defaults, scheduling and expiry, priority, correlation, attachment refs and admission work the same
   for both. Use `service.enqueue` to prepare and admit, or [relay the staged value](#stage-a-host-owned-outbox).
   The SMTP capacity opt-in is for SMTP only.
+
+## Prepare app-supplied HTML for Amazon SES
+
+Import `defineSesHtmlTemplate`, `SesHtmlTemplate`, `SesHtmlPreparedFields` and `SesSnapshot` from the package root.
+Producers and outbox relays need no SES SDK, credentials or region setting. Call `await stageSesReceipt(42)` to
+stage a receipt without contacting a queue or AWS. The `.invalid` addresses are placeholders.
+
+<!-- example: ses-html -->
+
+```typescript
+import {
+  createEmailTemplateRegistry,
+  defineSesHtmlTemplate,
+  type SesHtmlPreparedFields,
+} from '@web-ts-toolkit/email-service';
+
+const receipt = defineSesHtmlTemplate({
+  kind: 'ses-html',
+  revision: 'v1',
+  defaults: { from: { address: 'billing@example.invalid' } }, // Replace with a sender verified in your SES region.
+  parseInput(value) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new Error('Expected order ID');
+    return value;
+  },
+  prepare(orderId): SesHtmlPreparedFields {
+    return {
+      to: [{ address: 'buyer@example.invalid' }],
+      subject: `Receipt for order ${orderId}`,
+      html: `<p>Payment received for order <strong>${orderId}</strong>.</p>`,
+      text: `Payment received for order ${orderId}.`,
+    };
+  },
+});
+
+const registry = createEmailTemplateRegistry({ receipt });
+
+function stageSesReceipt(orderId: number) {
+  return registry.prepare('example-app', {
+    templateKey: 'receipt',
+    input: orderId,
+    intent: { orderId },
+    key: { kind: 'single', idempotencyKey: `receipt-${orderId}` },
+    provider: { kind: 'ses', key: 'transactional-ses', mode: 'live' },
+  });
+}
+```
+
+- `parseInput` determines the command's input type. Return the final strings from `prepare` (sync or async).
+  The package preserves them as supplied; interpolation, escaping and any sanitization are your application's
+  responsibility. The frozen V1 snapshot has `kind: 'ses'` and no hosted-template fields or `contentKind`.
+- The subject must be nonblank and header-safe (up to 512 UTF-8 bytes). HTML must be nonempty (up to 512 KiB);
+  optional text, when present, must be nonempty (up to 256 KiB). Omit `text` for HTML-only mail. The complete
+  canonical snapshot, including JSON escaping, is capped at 1 MiB.
+- All mailboxes (including From and optional Reply-To) are address-only. Use ASCII addresses and Punycode for
+  internationalized domains. Use 1–50 recipients across To, Cc and Bcc; To can be omitted when Cc or Bcc is present.
+  The larger SMTP-only queue does not support SES.
+- Use `service.enqueue` to prepare and admit in one call, or
+  [commit and relay the staged value unchanged](#stage-a-host-owned-outbox). The worker's live SES profile must
+  match the frozen key.
 
 ## Enqueue or relay a job
 
@@ -515,6 +576,86 @@ snapshot has `templateId` and `data` and no `contentKind` field. Route HTML only
    Let normal retention and cleanup prune terminal payloads; a queue with no due jobs can still contain them.
    Do not regenerate or resend messages to downgrade.
 
+## Configure an Amazon SES profile
+
+Install the optional peer in the worker: `pnpm add @aws-sdk/client-sesv2@^3.1167.0` (tested at 3.1167.0).
+Import `createSesProvider` and `SesProviderOptions` from `/ses`. Supply an explicit [SES API region][ses-regions]
+and an AWS credential identity or SDK credential provider. Prefer temporary credentials from a workload IAM
+role. Keep credentials in worker configuration and out of queue payloads and logs. A supplied credential
+provider is called during submission.
+
+<!-- example: ses-worker -->
+
+```typescript
+import { createEmailWorker, type EmailStore } from '@web-ts-toolkit/email-service';
+import { createSesProvider, type SesProviderOptions } from '@web-ts-toolkit/email-service/ses';
+
+function configureSesWorker(store: EmailStore, region: string, credentials: SesProviderOptions['credentials']) {
+  const provider = createSesProvider({ key: 'transactional-ses', region, credentials });
+  const worker = createEmailWorker({ scope: 'example-app', store, providers: [provider] });
+  return { provider, worker };
+}
+```
+
+Pass the caller-ready store for the staged job's queue and the intended region, for example `us-west-2`.
+Configuring the worker and provider does no network I/O. [Run the worker](#run-a-worker) when the host is
+ready to send.
+
+- [Verify the From address or domain][ses-identities] in the chosen AWS region. Grant the worker role
+  [`ses:SendEmail`][ses-iam] scoped to that sender identity's ARN; for a domain identity you can also restrict
+  `ses:FromAddress`. In the [SES sandbox][ses-sandbox], recipients must be verified or use the SES mailbox
+  simulator. The profile is still `mode: 'live'`: sandbox sends to permitted recipients are real submissions,
+  with no validation-only result. Request production access in each sending region for unverified external
+  recipients. [SES quotas][ses-quotas] are per account and region and count recipients across To/Cc/Bcc, so a
+  message to three recipients uses three slots. Pace workers for both the per-second and rolling 24-hour
+  quotas, including other senders using that account and region. The sandbox limits are one per second and
+  200 per 24 hours.
+- Use ordinary [SES attachments][ses-attachments] with allowed types and filename extensions. Supply existing
+  `AttachmentRef`s and matching worker `attachmentResolvers`; the worker verifies the bytes before handoff.
+  The limit is five files, 2 MiB each and 5 MiB total before encoding. The encoded API request is capped at
+  8 MiB. SES's larger message size limit does not raise these package limits. SES validates file types; inline
+  attachments and raw MIME are outside this profile.
+- Preflight builds a Simple `SendEmail` request without I/O. After durable handoff, the adapter makes at most
+  one regional HTTPS POST over verified TLS, with no endpoint overrides, redirects or SDK retries.
+  `ses_accepted` requires a complete `200` with a valid `MessageId`, recorded as `providerMessageId`. This
+  confirms SES acceptance, not delivery or per-recipient status.
+- The queue retries only confirmed throttling (`ses_throttled`) with absent or valid, unambiguous retry
+  floors, or proven transient nontransmission (`not_transmitted`), within the job's retry policy and expiry.
+  A throttle can supply `Retry-After` (seconds or HTTP date) or `x-amz-retry-after` (milliseconds); the queue
+  observes the later floor when both are valid.
+  A definitive rejection (`ses_rejected`) or configuration failure is terminal. A lost acknowledgement,
+  timeout, `5xx`, or other uncertain evidence leaves an `unknown` hold with no automatic resend. SES
+  `SendEmail` has no submission idempotency token or status lookup for a lost acknowledgement.
+- To investigate an `unknown` hold, enable event publishing on the sender identity's
+  [default configuration set][ses-default-config-set] in the sending region. This profile uses the identity's
+  default set and does not select a set per request. In published events, compare the exact attempt UUID
+  from the job's `latestAttempt.attemptId` (after confirming the current hold with `admin.getJob(jobId)`) with
+  the values in `mail.tags['email-service-attempt-id']`. The tag is for correlation only. A `Send` event can
+  confirm acceptance; `Delivery` records handoff to the recipient's mail server. A missing event proves
+  nothing about transmission. Follow the [hold resolution procedure](#recover-unresolved-submissions)
+  for any redrive, which is an explicit operator decision with duplicate risk.
+
+[ses-regions]: https://docs.aws.amazon.com/general/latest/gr/ses.html#ses_region
+[ses-identities]: https://docs.aws.amazon.com/ses/latest/dg/creating-identities.html
+[ses-iam]: https://docs.aws.amazon.com/ses/latest/dg/control-user-access.html
+[ses-sandbox]: https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html
+[ses-quotas]: https://docs.aws.amazon.com/ses/latest/dg/quotas.html
+[ses-attachments]: https://docs.aws.amazon.com/ses/latest/dg/attachments.html
+[ses-default-config-set]: https://docs.aws.amazon.com/ses/latest/dg/managing-configuration-sets.html#default-config-sets
+
+### Roll out or roll back SES
+
+1. Keep legacy Mongo catalogs in place. If using MongoDB, provision a [separate SES-enabled pair](#use-a-separate-mongodb-pair-for-ses).
+   Upgrade all readers (including relays, admission, admin and workers) before enabling SES producers. Every
+   worker sharing the queue and scope needs the matching SES profile and attachment resolvers.
+2. Keep the profile key bound to the same AWS account, region and sending route while work is queued or held.
+   Use a new key for a new route and send only new work there. Keep already staged and admitted work in its
+   original scope and backing: a route change is not a retry and changes the admission fingerprint.
+3. For rollback, stop staging and admitting new SES work first. Keep compatible readers and the SES profile
+   for existing outboxes, scheduled jobs, retries and uncertain holds until those are resolved and retained
+   SES rows are pruned under normal retention. Run older binaries on their original legacy catalog only.
+   Leave previously admitted work on its original route through cleanup.
+
 ## In-process store for tests and development
 
 <!-- example: memory -->
@@ -624,10 +765,10 @@ under that key results in `idempotency_conflict`.
 
 ### Implement a custom provider
 
-Use `EmailProvider<SmtpSnapshot>` or `EmailProvider<SendGridSnapshot>` to implement one of the supported
-protocols. Keep `prepare` synchronous and free of I/O. This SMTP test double matches the `standard-smtp` profile
-from the local template example. Use it only with an isolated test queue: it records synthetic acceptance and
-sends nothing.
+Use `EmailProvider<SmtpSnapshot>`, `EmailProvider<SendGridSnapshot>` or `EmailProvider<SesSnapshot>` for the
+supported protocols. Keep `prepare` synchronous and free of I/O. This SMTP test double matches the
+`standard-smtp` profile from the local template example. Use it only with an isolated test queue: it records
+synthetic acceptance and sends nothing.
 
 <!-- example: custom-provider -->
 
@@ -675,9 +816,9 @@ list or any `smtp_partial` result, call `createSmtpAcceptanceResult(recipients, 
 (no optional peer). It copies and freezes the evidence without reordering it, and returns `smtp_partial` only
 when both statuses are present. Empty, all-rejected, or malformed evidence throws `invalid_command`; an
 all-rejected list is not acceptance. Omit `messageId` unless it is `<${attemptId}@email.invalid>` for this attempt.
-Only live `sendgrid_accepted` can include `providerMessageId`, and only `sendgrid_throttled` can include a
-provider `retryHint` (`delayMs`, `notBefore`, or both). Sandbox success is `sendgrid_validated`, not
-`sendgrid_accepted`.
+`providerMessageId` is required for `ses_accepted` and optional for live `sendgrid_accepted`. Only
+`sendgrid_throttled` and `ses_throttled` can include a provider `retryHint` (`delayMs`, `notBefore`, or both).
+SendGrid sandbox success is `sendgrid_validated`.
 
 This tightens the TypeScript contract without changing stored formats or submission semantics. The worker still
 checks evidence against the actual envelope and profile mode. Invalid evidence after handoff becomes `unknown` with reason
@@ -889,11 +1030,39 @@ async function openStore(replicaSetUri: string) {
   result data; a provider accepting a submission would not establish inbox delivery. Host driver command
   monitoring can see private BSON; don't enable raw command logging in production.
 
+### Use a separate MongoDB pair for SES
+
+The default Mongo catalog does not admit SES jobs. Use `enableSes: true` with two explicitly named, distinct
+collections, neither `email_jobs` nor `email_activities`. This selects a V1 pair that supports SES alongside
+SMTP and SendGrid. It cannot be combined with `smtpCapacity`. Use the same pair and `enableSes` setting in
+every process that opens this queue.
+
+<!-- example: ses-mongoose -->
+
+```typescript
+import type { Connection } from 'mongoose';
+import { createMongooseEmailStore } from '@web-ts-toolkit/email-service/mongoose';
+
+async function openSesStore(connection: Connection) {
+  const store = createMongooseEmailStore(connection, {
+    enableSes: true,
+    jobsCollection: 'email_ses_jobs',
+    activitiesCollection: 'email_ses_activities',
+  });
+  await store.ready();
+  return store;
+}
+```
+
+Use an open [caller-owned connection](#durable-store-with-mongoose). Readiness verifies both existing
+catalogs before installing a missing compatible member. It does not alter validators or copy existing
+jobs. Default and SES-enabled handles reject each other's catalogs. V1 memory supports SES without an option.
+
 ## Opt in to larger SMTP envelopes
 
-Omit `smtpCapacity` for V1: **50 total To/Cc/Bcc recipients**, unchanged default SMTP and SendGrid live/sandbox
-behavior, and the existing store definitions. The opt-in is for live SMTP only. It accepts one complete envelope
-per message; it never splits or truncates the envelope. To/Cc stay visible; Bcc stays envelope-only.
+Omit `smtpCapacity` for the V1 limit of **50 total To/Cc/Bcc recipients**. V1 supports SMTP, SendGrid live/sandbox,
+and SES with a compatible store. The larger-envelope opt-in is for live SMTP only. It accepts one complete
+envelope per message; it never splits or truncates the envelope. To/Cc stay visible; Bcc stays envelope-only.
 
 Choose one **canonical lowercase UUIDv4** for the logical store and an integer `maxRecipients` from **51 to 1,000**.
 Keep that binding in trusted host configuration and pass it as `smtpCapacity` to every factory in that queue:
@@ -1450,7 +1619,8 @@ above. `AttachmentRef` and `AttachmentResolver` stay at the root.
 
 The root, `/sendgrid` and `/attachments` have no runtime or declaration dependency on optional peers. A
 type-only `/smtp` import does not require Nodemailer. Both Mongoose runtime modules load without Mongoose,
-but their declarations and factory inputs require it. Importing `/attachments/s3` or `/attachments/azure`
-without its SDK gives a module-not-found error naming that peer. For TypeScript apps using Mongoose or a
-cloud SDK, install Node declarations (`@types/node`) for your Node version. No entrypoint opens a connection,
-registers a model, starts a timer, or submits mail when imported.
+but their declarations and factory inputs require it. The runtime and declarations for `/ses`,
+`/attachments/s3` and `/attachments/azure` require their respective SDKs. Importing one without its SDK
+gives a module-not-found error naming that peer. For TypeScript apps using Mongoose or a cloud SDK, install
+Node declarations (`@types/node`) for your Node version. No entrypoint opens a connection, registers a
+model, starts a timer, or submits mail when imported.

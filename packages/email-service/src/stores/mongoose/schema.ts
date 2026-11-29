@@ -63,12 +63,12 @@ function laneIndexes(indexes: readonly Index[], capacity?: CapacityContext): rea
   return capacity ? indexes.map((index) => ({ ...index, name: indexName(index.name, capacity) })) : indexes;
 }
 
-export function jobSchema(name: string, capacity?: CapacityContext): CollectionSchema {
-  return { name, validator: jobValidator(capacity), indexes: laneIndexes(jobIndexes, capacity) };
+export function jobSchema(name: string, capacity?: CapacityContext, enableSes = false): CollectionSchema {
+  return { name, validator: jobValidator(capacity, enableSes), indexes: laneIndexes(jobIndexes, capacity) };
 }
 
-export function activitySchema(name: string, capacity?: CapacityContext): CollectionSchema {
-  return { name, validator: activityValidator(capacity), indexes: laneIndexes(activityIndexes, capacity) };
+export function activitySchema(name: string, capacity?: CapacityContext, enableSes = false): CollectionSchema {
+  return { name, validator: activityValidator(capacity, enableSes), indexes: laneIndexes(activityIndexes, capacity) };
 }
 
 function simple(collation: unknown): boolean {

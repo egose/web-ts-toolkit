@@ -9,7 +9,8 @@ import type {
 import { readProviderResult } from '../../internal/attempt-codecs';
 import { readProviderCall, readProviderSubmission } from '../../internal/provider-preparation';
 import { headerString, identifier, invalid, readRecord } from '../../internal/validation';
-import { submitSendGrid, type SendGridIo } from './submit';
+import type { HttpsIo } from '../https';
+import { submitSendGrid } from './submit';
 
 function mailbox({ address, name }: Mailbox) {
   return { email: address, ...(name === undefined ? {} : { name }) };
@@ -57,7 +58,7 @@ function encode({ snapshot, attachments }: ProviderSubmission<SendGridSnapshot>)
 }
 
 /** Internal transport injection only. The public factory never accepts it. */
-export function createSendGridProfile(options: unknown, io?: SendGridIo): EmailProvider<SendGridSnapshot> {
+export function createSendGridProfile(options: unknown, io?: HttpsIo): EmailProvider<SendGridSnapshot> {
   const code = 'invalid_config';
   const raw = readRecord(options, ['key', 'apiKey'], ['mode'], code);
   const mode = Object.hasOwn(raw, 'mode') ? raw.mode : SENDGRID_DEFAULT_MODE;

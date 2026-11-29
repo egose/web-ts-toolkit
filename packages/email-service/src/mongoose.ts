@@ -51,11 +51,16 @@ const MAX_IN_FLIGHT = 32;
 
 /** Store on a caller-owned connection. Name overrides are V1-only and use ASCII letters, numbers and `_`. */
 export type MongooseEmailStoreOptions = {
-  /** Owns a separate jobs/activities pair under an immutable binding; do not combine with V1 name overrides. */
+  /** Owns a separate jobs/activities pair under an immutable binding; do not combine with V1 options. */
   smtpCapacity?: SmtpCapacity;
-  /** Defaults to `email_jobs`. */
+  /**
+   * Opt into SES alongside SMTP and SendGrid on a separate V1 pair. Supply two distinct collection names,
+   * neither `email_jobs` nor `email_activities`. Incompatible with `smtpCapacity`. Omit for the legacy catalog.
+   */
+  enableSes?: true;
+  /** Required with `enableSes`; defaults to `email_jobs` on the legacy catalog. */
   jobsCollection?: string;
-  /** Defaults to `email_activities`. */
+  /** Required with `enableSes`; defaults to `email_activities` on the legacy catalog. */
   activitiesCollection?: string;
   /** Reserved connection-local model name (defaults to `EmailJobV1`). The store does not register a model. */
   jobsModelName?: string;
@@ -66,10 +71,12 @@ export type MongooseEmailStoreOptions = {
 const NAME_KEYS = ['jobsCollection', 'activitiesCollection', 'jobsModelName', 'activitiesModelName'] as const;
 
 function readStoreConfig(options: MongooseEmailStoreOptions) {
-  const input = readRecord(options, [], [...NAME_KEYS, 'smtpCapacity'], 'invalid_config');
+  const input = readRecord(options, [], [...NAME_KEYS, 'smtpCapacity', 'enableSes'], 'invalid_config');
+  const enableSes = input.enableSes === true;
+  if (Object.hasOwn(input, 'enableSes') && !enableSes) invalid('invalid_config');
   const capacity = readCapacityOption(input);
   if (capacity) {
-    if (NAME_KEYS.some((key) => Object.hasOwn(input, key))) invalid('invalid_config');
+    if (enableSes || NAME_KEYS.some((key) => Object.hasOwn(input, key))) invalid('invalid_config');
     const { namespace } = capacity.binding;
     const prefix = `email_smtp_v2.${namespace}`;
     const modelId = namespace.replaceAll('-', '_');
@@ -79,7 +86,7 @@ function readStoreConfig(options: MongooseEmailStoreOptions) {
       jobsModelName: `EmailSmtpV2Job_${modelId}`,
       activitiesModelName: `EmailSmtpV2Activity_${modelId}`,
     });
-    return { names, capacity };
+    return { names, capacity, enableSes };
   }
   const names = { ...MONGOOSE_DEFAULT_NAMES } as Record<(typeof NAME_KEYS)[number], string>;
   for (const key of NAME_KEYS) {
@@ -90,19 +97,27 @@ function readStoreConfig(options: MongooseEmailStoreOptions) {
   }
   if (names.jobsCollection === names.activitiesCollection || names.jobsModelName === names.activitiesModelName)
     invalid('invalid_config');
-  return { names: Object.freeze(names), capacity };
+  if (
+    enableSes &&
+    [names.jobsCollection, names.activitiesCollection].some(
+      (name) => name === MONGOOSE_DEFAULT_NAMES.jobsCollection || name === MONGOOSE_DEFAULT_NAMES.activitiesCollection,
+    )
+  )
+    invalid('invalid_config');
+  return { names: Object.freeze(names), capacity, enableSes };
 }
 
 /**
  * Durable store on an explicit caller-owned Mongoose 9.12.2+ connection. Open it yourself, then await
  * `store.ready()` before use. Requires a writable, journaled MongoDB 8.x WiredTiger replica set. The store
  * never registers models, connects, closes, or joins a caller session. Use dedicated private collections.
- * For `smtpCapacity`, readiness installs missing definitions in the bound pair, never changes V1 definitions.
+ * Readiness checks both catalogs and installs only missing compatible definitions. Use a separate
+ * `enableSes` pair for SES jobs or a separate `smtpCapacity` pair for larger SMTP envelopes.
  * After `write_unconfirmed` do not work an unconfirmed claim or launch after an unconfirmed handoff.
  */
 export function createMongooseEmailStore(connection: Connection, options: MongooseEmailStoreOptions = {}): EmailStore {
   checkConnectionType(connection);
-  const { names, capacity } = readStoreConfig(options);
+  const { names, capacity, enableSes } = readStoreConfig(options);
   const io = new MongoConnection(connection, names);
   let readyBinding: Binding | undefined;
   let preparing = false;
@@ -137,13 +152,11 @@ export function createMongooseEmailStore(connection: Connection, options: Mongoo
         budget.check();
         const binding = io.bind();
         await io.verifyTopology(binding, budget);
-        const jobs = jobSchema(names.jobsCollection, capacity);
-        const activities = activitySchema(names.activitiesCollection, capacity);
-        if (capacity) {
-          await checkExistingCollection(io, binding, budget, jobs);
-          await checkExistingCollection(io, binding, budget, activities);
-        }
-        // Establish jobs first: another cap for this namespace cannot win the activities half.
+        const jobs = jobSchema(names.jobsCollection, capacity, enableSes);
+        const activities = activitySchema(names.activitiesCollection, capacity, enableSes);
+        await checkExistingCollection(io, binding, budget, jobs);
+        await checkExistingCollection(io, binding, budget, activities);
+        // Establish jobs first so a competing setup for the same pair cannot win only the activities half.
         await prepareCollection(io, binding, budget, jobs);
         await prepareCollection(io, binding, budget, activities);
         // Confirm the server can execute the actual exact read path on both namespaces. Probe
@@ -185,6 +198,7 @@ export function createMongooseEmailStore(connection: Connection, options: Mongoo
     insert(scope, input, call) {
       return run(call, false, async (ops) => {
         const safe = readStoreAdmission(scopeToken(scope), input, capacity);
+        if (!enableSes && safe.command.snapshot.kind === 'ses') invalid('store_incompatible');
         if (await ops.byAdmission(scope, safe.admissionKey)) return Object.freeze({ status: 'duplicate' });
         if (await ops.byJob(scope, safe.jobId)) invalid('invalid_command');
         const job = newJob(safe, { now: await ops.now(), revision: randomUUID() }, capacity);

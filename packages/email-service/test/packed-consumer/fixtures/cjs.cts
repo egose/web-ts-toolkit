@@ -23,6 +23,10 @@ function dtoVersion(
   return row.version;
 }
 
+function narrowSesSnapshot(snapshot: email.EmailSnapshot): email.SesSnapshot | null {
+  return snapshot.kind === 'ses' ? snapshot : null;
+}
+
 function createBatch<T extends email.TemplateMap>(service: email.EmailService<T>, worker: email.EmailWorker) {
   return email.createEmailBatchService({ service, worker });
 }
@@ -43,6 +47,7 @@ type Templates = {
   welcome: email.LocalTemplate<string, { name: string }>;
   reminder: email.SendGridTemplate<{ hours: number }, { hours: number }>;
   invoice: typeof invoiceTemplate;
+  sesReceipt: email.SesHtmlTemplate<number>;
 };
 
 function admissionOnly(service: email.EmailService<Templates>, staged: email.PreparedEmailCommand) {
@@ -81,17 +86,27 @@ function checkTemplateCommands(
     intent: { invoiceId: 42 },
     provider: reminder.provider,
   } satisfies email.TemplateCommand<Templates>;
+  const sesReceipt = {
+    templateKey: 'sesReceipt',
+    input: 42,
+    intent: { invoiceId: 42 },
+    provider: { kind: 'ses', key: 'transactional-ses', mode: 'live' },
+  } satisfies email.TemplateCommand<Templates>;
 
   acceptShared(welcome);
   acceptShared(reminder);
   acceptShared(invoice);
+  acceptShared(sesReceipt);
   acceptShared({ ...reminder, provider: { ...reminder.provider, mode: 'live' } });
   acceptConcrete(invoice);
   acceptConcrete({ ...invoice, provider: { ...invoice.provider, mode: 'live' } });
+  acceptConcrete(sesReceipt);
   // @ts-expect-error SMTP cannot use sandbox mode, even with a widened map.
   acceptShared({ ...welcome, provider: { ...welcome.provider, mode: 'sandbox' } });
   // @ts-expect-error SendGrid still only supports live and sandbox modes.
   acceptShared({ ...reminder, provider: { ...reminder.provider, mode: 'preview' } });
+  // @ts-expect-error SES cannot use sandbox mode, even with a widened map.
+  acceptShared({ ...sesReceipt, provider: { ...sesReceipt.provider, mode: 'sandbox' } });
   // @ts-expect-error A local key still needs its own input type.
   acceptConcrete({ ...welcome, input: reminder.input });
   // @ts-expect-error A hosted key still needs its own input type.
@@ -108,6 +123,8 @@ function checkTemplateCommands(
   acceptConcrete({ ...invoice, provider: { ...invoice.provider, kind: 'sendgrid-html' } });
   // @ts-expect-error SendGrid supports live and sandbox modes for HTML too.
   acceptConcrete({ ...invoice, provider: { ...invoice.provider, mode: 'preview' } });
+  // @ts-expect-error An SES definition requires an SES profile.
+  acceptConcrete({ ...sesReceipt, provider: welcome.provider });
 }
 
 function checkSendGridSnapshots(input: email.ProviderSubmission<email.SendGridSnapshot>) {
@@ -169,6 +186,7 @@ const providerResults = [
   smtpAccepted,
   email.createSmtpAcceptanceResult(recipients),
   { outcome: 'accepted', retry: 'never', stage: 'http', reason: 'sendgrid_accepted' },
+  { outcome: 'accepted', retry: 'never', stage: 'http', reason: 'ses_accepted', providerMessageId: 'synthetic-id' },
   { outcome: 'validated', retry: 'never', stage: 'http', reason: 'sendgrid_validated' },
   { ...throttle, retryHint: { delayMs: 200, notBefore: 0 } },
 ] satisfies readonly email.ProviderResult[];
@@ -199,8 +217,10 @@ function rejectInvalidEvidence(check: (result: email.ProviderResult) => void) {
   check({ ...throttle, outcome: 'unsubmitted' });
   // @ts-expect-error the smtp_accepted reason cannot use the HTTP stage
   check({ ...smtpAccepted, stage: 'http' });
-  // @ts-expect-error providerMessageId is only compatible with SendGrid live acceptance
+  // @ts-expect-error SMTP acceptance cannot include an HTTP provider message ID
   check({ ...smtpAccepted, providerMessageId: 'synthetic-id' });
+  // @ts-expect-error SES acceptance requires a provider message ID
+  check({ outcome: 'accepted', retry: 'never', stage: 'http', reason: 'ses_accepted' });
 }
 
 function rejectInvalidConstruction(result: ReturnType<typeof email.createSmtpAcceptanceResult>) {
@@ -222,6 +242,7 @@ export = {
   memory,
   boundSmtp,
   dtoVersion,
+  narrowSesSnapshot,
   createBatch,
   admissionOnly,
   checkTemplateCommands,

@@ -86,6 +86,32 @@ export const LEGACY_SENDGRID_OUTBOX = {
   },
 } as const satisfies PreparedEmailCommand;
 
+/** SMTP counterpart captured on 2a9cfc01 for SCOPE and command using ManualClock. */
+export const LEGACY_SMTP_OUTBOX = {
+  version: 1,
+  scope: SCOPE,
+  key: command.key,
+  scheduleAt: null,
+  intentHash: '3aecd86ce199b0da77a7e84d128fb19a1e04f92a138d00f592c4ea83d3c3f91d',
+  fingerprint: 'ff383ce2e3ad0a904991ee24e32d7845353553e95e74e689062a53b66190b05d',
+  snapshotHash: '21e5753008db6e0cbfcebb10e6b93d08c7840a0fa463e248eaa83c4cda47aee2',
+  snapshot: {
+    version: 1,
+    template: { key: 'local', revision: 'rev1' },
+    preparedAt: NOW,
+    expiresAt: 1_700_086_400_000,
+    kind: 'smtp',
+    provider: SMTP,
+    envelope: { from: FROM, to: [TO], cc: [], bcc: [] },
+    priority: 0,
+    attachments: [],
+    correlation: {},
+    subject: ' Hello <a>&" ',
+    html: '<p>&lt;a&gt;&amp;&quot;</p>',
+    text: 'Hello <a>&"\n',
+  },
+} as const satisfies PreparedEmailCommand;
+
 export function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
   let reject!: (reason?: unknown) => void;

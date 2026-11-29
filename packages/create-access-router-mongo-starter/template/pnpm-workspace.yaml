@@ -1,2 +1,14 @@
 allowBuilds:
   esbuild: false
+
+# The starter lockfile is resolved as soon as this toolkit release is published.
+minimumReleaseAgeExclude:
+- '@web-ts-toolkit/access-router@{{VERSION}}'
+- '@web-ts-toolkit/access-router-client@{{VERSION}}'
+- '@web-ts-toolkit/access-router-react@{{VERSION}}'
+- '@web-ts-toolkit/access-router-runtime@{{VERSION}}'
+- '@web-ts-toolkit/express-json-router@{{VERSION}}'
+- '@web-ts-toolkit/express-response-handler@{{VERSION}}'
+- '@web-ts-toolkit/express-runtime@{{VERSION}}'
+- '@web-ts-toolkit/http-errors@{{VERSION}}'
+- '@web-ts-toolkit/utils@{{VERSION}}'

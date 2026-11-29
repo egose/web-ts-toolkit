@@ -3,9 +3,9 @@ import type { ServerOptions } from 'node:https';
 import { createServer } from 'node:net';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { EmailClock, ProviderResult } from '../../src';
-import { MESSAGE_LIMITS, SENDGRID_REQUEST_MAX_BYTES, SENDGRID_RESPONSE_MAX_BYTES } from '../../src/constants';
+import { HTTPS_RESPONSE_MAX_BYTES, MESSAGE_LIMITS, SENDGRID_REQUEST_MAX_BYTES } from '../../src/constants';
+import type { HttpsResolver } from '../../src/providers/https';
 import { createSendGridProfile } from '../../src/providers/sendgrid/profile';
-import type { SendGridResolver } from '../../src/providers/sendgrid/submit';
 import { COMPOSITE_TYPES } from '../conformance/smtp-attachment-fixture';
 import { latch, LOOPBACK } from '../smtp/loopback';
 import { createSmtpTlsFixture } from '../smtp/tls-fixture';
@@ -205,7 +205,7 @@ describe('SendGrid fixed HTTPS POST', () => {
         method: 'POST',
         path: '/v3/mail/send',
         insecureHTTPParser: false,
-        maxHeaderSize: SENDGRID_RESPONSE_MAX_BYTES,
+        maxHeaderSize: HTTPS_RESPONSE_MAX_BYTES,
       });
       expect(request.agent).toBeUndefined();
     }
@@ -463,15 +463,15 @@ describe('SendGrid complete response evidence', () => {
   });
 
   it('caps the actual wire size, not just the decoded body size', async () => {
-    const sampleHead = responseHead(429, [`Content-Length: ${SENDGRID_RESPONSE_MAX_BYTES}`]);
-    const fit = SENDGRID_RESPONSE_MAX_BYTES - Buffer.byteLength(sampleHead);
+    const sampleHead = responseHead(429, [`Content-Length: ${HTTPS_RESPONSE_MAX_BYTES}`]);
+    const fit = HTTPS_RESPONSE_MAX_BYTES - Buffer.byteLength(sampleHead);
     await expect(reply(fixedResponse(429, [], '.'.repeat(fit)))).resolves.toEqual(THROTTLED);
     await expect(reply(fixedResponse(429, [], '.'.repeat(fit + 1)))).resolves.toEqual(UNCERTAIN);
-    await expect(reply(fixedResponse(429, [`X-Opaque: ${'.'.repeat(SENDGRID_RESPONSE_MAX_BYTES)}`]))).resolves.toEqual(
+    await expect(reply(fixedResponse(429, [`X-Opaque: ${'.'.repeat(HTTPS_RESPONSE_MAX_BYTES)}`]))).resolves.toEqual(
       UNCERTAIN,
     );
     const chunkedHead = responseHead(429, ['Transfer-Encoding: chunked']);
-    const decodedSize = SENDGRID_RESPONSE_MAX_BYTES - chunkedHead.length;
+    const decodedSize = HTTPS_RESPONSE_MAX_BYTES - chunkedHead.length;
     const chunked = `${chunkedHead}${decodedSize.toString(16)}\r\n${'.'.repeat(decodedSize)}\r\n0\r\n\r\n`;
     await expect(reply(chunked)).resolves.toEqual(UNCERTAIN);
   });
@@ -481,10 +481,10 @@ describe('SendGrid transport ownership and deadline', () => {
   it.each(['abort', 'deadline'] as const)(
     'cancels DNS at %s and ignores late successful callback delivery',
     async (stop) => {
-      type Resolve = Parameters<SendGridResolver['resolve4']>[1];
+      type Resolve = Parameters<HttpsResolver['resolve4']>[1];
       const callbacks: Resolve[] = [];
       const cancel = vi.fn();
-      const lookup: SendGridResolver = {
+      const lookup: HttpsResolver = {
         resolve4: (_host, callback) => callbacks.push(callback),
         resolve6: (_host, callback) => callbacks.push(callback),
         cancel,
@@ -598,7 +598,7 @@ describe('SendGrid transport ownership and deadline', () => {
     ['ENOTFOUND', 'unsubmitted', 'never', 'provider_configuration'],
     ['UNRECOGNIZED', 'unknown', 'never', 'transport_uncertain'],
   ])('classifies a recognized pre-HTTP DNS failure by phase (%s)', async (code, outcome, retry, reason) => {
-    const fail: SendGridResolver['resolve4'] = (_host, cb) =>
+    const fail: HttpsResolver['resolve4'] = (_host, cb) =>
       queueMicrotask(() => cb(Object.assign(new Error('synthetic private DNS error'), { code }), []));
     const never = vi.fn(() => {
       throw new Error('Unexpected I/O');
