@@ -1,6 +1,7 @@
 export const GITIGNORE_FILE = '.gitignore';
 export const GITIGNORE_STAGING_ALIAS = '_gitignore';
 export const GENERATED_LOCKFILE = 'pnpm-lock.yaml';
+export const WORKSPACE_CONFIG_FILE = 'pnpm-workspace.yaml';
 
 /**
  * Allowed dotenv example-file policy: the only dotenv file that may be
@@ -30,6 +31,10 @@ export const SCAFFOLD_TEMPLATE_POLICY: TemplatePathPolicy = {
   gitignore: 'restore-from-alias',
   lockfile: 'preserve-shipped',
 };
+
+export function stampReleaseVersion(content: string, releaseVersion: string): string {
+  return content.replaceAll('{{VERSION}}', () => releaseVersion);
+}
 
 export function normalizeTemplatePath(pathValue: string): string {
   return pathValue.replace(/\\/g, '/');

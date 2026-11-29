@@ -629,36 +629,37 @@ describe('fail closed on invalid release lockfiles (CARMSF-02)', () => {
     }, 'carms-stage-ready-missing-');
   });
 
-  it('assertStagedTemplateReady accepts a clean stage and rejects drift', async () => {
+  it('stamps release-age exceptions before resolution and rejects workspace config drift', async () => {
     await withTestWorkspace((workspace) => {
       writeFileSync(resolve(workspace.source, '.gitignore'), '.env\n');
       writeFileSync(
         resolve(workspace.source, 'package.json'),
         JSON.stringify({ dependencies: { demo: '^{{VERSION}}' } }),
       );
-      stageTemplate({
+      const sourceConfig = resolve(workspace.source, 'pnpm-workspace.yaml');
+      const sourceConfigText = "allowBuilds:\n  esbuild: false\nminimumReleaseAgeExclude:\n  - 'demo@{{VERSION}}'\n";
+      const expectedConfig = sourceConfigText.replace('{{VERSION}}', '2.3.4');
+      writeFileSync(sourceConfig, sourceConfigText);
+
+      const options = {
         sourceDir: workspace.source,
         targetDir: workspace.target,
         releaseVersion: '2.3.4',
-        generateLockfile: (directory) => writeAgreedTestLockfile(directory),
+      };
+      stageTemplate({
+        ...options,
+        generateLockfile: (directory) => {
+          expect(readFileSync(resolve(directory, 'pnpm-workspace.yaml'), 'utf8')).toBe(expectedConfig);
+          writeAgreedTestLockfile(directory);
+        },
       });
 
-      expect(() =>
-        assertStagedTemplateReady({
-          sourceDir: workspace.source,
-          targetDir: workspace.target,
-          releaseVersion: '2.3.4',
-        }),
-      ).not.toThrow();
+      expect(readFileSync(sourceConfig, 'utf8')).toBe(sourceConfigText);
+      expect(() => assertStagedTemplateReady(options)).not.toThrow();
 
-      writeFileSync(resolve(workspace.target, 'extra.txt'), 'unexpected\n');
-      expect(() =>
-        assertStagedTemplateReady({
-          sourceDir: workspace.source,
-          targetDir: workspace.target,
-          releaseVersion: '2.3.4',
-        }),
-      ).toThrow('stale dist/template');
+      const stagedConfig = resolve(workspace.target, 'pnpm-workspace.yaml');
+      writeFileSync(stagedConfig, `${expectedConfig}  - 'unreviewed@1.0.0'\n`);
+      expect(() => assertStagedTemplateReady(options)).toThrow('"changed":["pnpm-workspace.yaml"]');
     }, 'carms-stage-ready-drift-');
   });
 

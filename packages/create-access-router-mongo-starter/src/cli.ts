@@ -34,7 +34,9 @@ import {
   GITIGNORE_FILE,
   GITIGNORE_STAGING_ALIAS,
   SCAFFOLD_TEMPLATE_POLICY,
+  WORKSPACE_CONFIG_FILE,
   isTemplatePathExcluded,
+  stampReleaseVersion,
 } from './shared/template-policy';
 
 // ---------------------------------------------------------------------------
@@ -390,11 +392,14 @@ function rewritePlaceholders(dir: string, values: ScaffoldValues): void {
     throw new Error('Template package.json must contain {{APP_NAME}} as its name.');
   }
   manifest.name = values.name;
-  let manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
-  if (manifestText.includes('{{VERSION}}')) {
-    manifestText = manifestText.replaceAll('{{VERSION}}', () => values.version);
+  writeFileSync(packageJson, stampReleaseVersion(`${JSON.stringify(manifest, null, 2)}\n`, values.version));
+
+  const workspaceConfigPath = join(dir, WORKSPACE_CONFIG_FILE);
+  if (existsSync(workspaceConfigPath)) {
+    const content = readFileSync(workspaceConfigPath, 'utf8');
+    const stamped = stampReleaseVersion(content, values.version);
+    if (stamped !== content) writeFileSync(workspaceConfigPath, stamped);
   }
-  writeFileSync(packageJson, manifestText);
 
   const serialized = {
     markdownTitle: escapeMarkdownTitle(values.title),
@@ -443,6 +448,8 @@ function validateTarget(dir: string): void {
     if (entry.path !== 'README.md') validateOperationalFile(path);
   }
   validateOperationalFile(packageJson);
+  const workspaceConfigPath = join(dir, WORKSPACE_CONFIG_FILE);
+  if (existsSync(workspaceConfigPath)) validateOperationalFile(workspaceConfigPath);
 }
 
 function validateGeneratedTree(dir: string): void {
