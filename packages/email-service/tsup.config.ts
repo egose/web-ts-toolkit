@@ -7,6 +7,7 @@ export default defineConfig({
     index: 'src/index.ts',
     smtp: 'src/smtp.ts',
     sendgrid: 'src/sendgrid.ts',
+    ses: 'src/ses.ts',
     mongoose: 'src/mongoose.ts',
     attachments: 'src/attachments.ts',
     'attachments-mongoose': 'src/attachments/mongoose.ts',
@@ -21,5 +22,12 @@ export default defineConfig({
   platform: 'node',
   bundle: true,
   splitting: false,
-  external: ['handlebars', 'mongoose', 'nodemailer', '@aws-sdk/client-s3', '@azure/storage-blob'],
+  external: [
+    'handlebars',
+    'mongoose',
+    'nodemailer',
+    '@aws-sdk/client-s3',
+    '@aws-sdk/client-sesv2',
+    '@azure/storage-blob',
+  ],
 });

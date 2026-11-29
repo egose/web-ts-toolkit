@@ -12,6 +12,7 @@ const snippets = {
   local: { exports: 'registry, welcomeCommand, prepared' },
   'sendgrid-template': { exports: 'reminder, stagedReminder' },
   'sendgrid-html': { exports: 'stagedReceipt' },
+  'ses-html': { commonjs: true, exports: 'stageSesReceipt' },
   admission: {
     imports: "import { registry, welcomeCommand } from './readme-local.mjs';",
     exports: 'store, service, first, again',
@@ -23,6 +24,7 @@ const snippets = {
   outbox: { exports: 'writeReminder, makeReminderRelay' },
   'smtp-profile': { needsBoth: true, exports: 'smtp' },
   'sendgrid-profile': { exports: 'validationProfile' },
+  'ses-worker': { peer: '@aws-sdk/client-sesv2', commonjs: true, exports: 'configureSesWorker' },
   memory: { exports: 'memoryStore' },
   worker: { exports: 'makeWorker, runDue' },
   'custom-provider': { exports: 'syntheticSmtp' },
@@ -43,6 +45,7 @@ const snippets = {
   },
   results: { exports: 'inspectResults' },
   mongoose: { needsBoth: true, exports: 'openStore' },
+  'ses-mongoose': { peer: 'mongoose', exports: 'openSesStore' },
   'smtp-capacity': { needsBoth: true, exports: 'configureCapacityLane' },
   'managed-producer': { exports: 'stageInvoice' },
   'managed-worker': { exports: 'makeInvoiceWorker' },
@@ -94,14 +97,14 @@ export function writeReadmeExamples(readme, consumer, { peers, legacy }) {
   for (const [, name, source] of blocks) {
     const wiring = snippets[name];
     const managed = name.startsWith('managed-');
-    if (!legacy && !managed) continue;
+    if (!legacy && !managed && !name.startsWith('ses-')) continue;
     if (wiring.peer && !peers[wiring.peer]) continue;
     if (wiring.needsBoth && !(peers.mongoose && peers.nodemailer)) continue;
     const stem = `readme-${name}`;
     const pieces = [wiring.imports, source, wiring.exports && `export { ${wiring.exports} };`];
     writeFileSync(join(consumer, `${stem}.mts`), `${pieces.filter(Boolean).join('\n')}\n`);
     files.esm.push(`${stem}.mts`);
-    if (managed) {
+    if (managed || wiring.commonjs) {
       assert.equal(wiring.imports, undefined, 'wire up additional CommonJS context if a recipe needs it');
       writeFileSync(join(consumer, `${stem}.cts`), `${withRequireImports(source)}\nexport = { ${wiring.exports} };\n`);
       files.cjs.push(`${stem}.cts`);

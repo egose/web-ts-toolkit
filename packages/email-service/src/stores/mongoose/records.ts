@@ -181,6 +181,13 @@ const provider = objectSchema({
 const template = objectSchema({ key: string, revision: string });
 const correlation = { ...bsonObject, maxProperties: MESSAGE_LIMITS.correlationEntries, additionalProperties: string };
 const smtpProvider = objectSchema({ kind: { enum: ['smtp'] }, key: string, mode: { enum: ['live'] } });
+const sesProvider = objectSchema({ kind: { enum: ['ses'] }, key: string, mode: { enum: ['live'] } });
+const providerWithSes = { oneOf: [provider, sesProvider] };
+
+function providerSchema(capacity: CapacityContext | undefined, enableSes: boolean): Document {
+  if (capacity) return smtpProvider;
+  return enableSes ? providerWithSes : provider;
+}
 
 function resultFields(capacity?: CapacityContext) {
   const max = recipientLimit(capacity);
@@ -313,7 +320,7 @@ function withBsonLimit(validator: Document, maxBytes: number | undefined): Docum
       };
 }
 
-export function jobValidator(capacity?: CapacityContext): Document {
+export function jobValidator(capacity?: CapacityContext, enableSes = false): Document {
   const validator = {
     $jsonSchema: {
       ...objectSchema(
@@ -335,7 +342,7 @@ export function jobValidator(capacity?: CapacityContext): Document {
           snapshot: capacity ? smtpSnapshot(capacity) : bsonObject,
           retry: objectSchema({ maxAttempts: numeric, baseDelayMs: numeric, maxDelayMs: numeric }),
           retention: objectSchema({ payloadMs: numeric, historyMs: numeric, idempotencyMs: numeric }),
-          provider: capacity ? smtpProvider : provider,
+          provider: providerSchema(capacity, enableSes),
           template,
           correlation,
           recipientCounts: countsSchema(capacity),
@@ -384,7 +391,7 @@ export function jobValidator(capacity?: CapacityContext): Document {
   return withBsonLimit(validator, capacity?.limits.jobBsonBytes);
 }
 
-export function activityValidator(capacity?: CapacityContext): Document {
+export function activityValidator(capacity?: CapacityContext, enableSes = false): Document {
   const identity = { _id: uuid, scope, jobId: uuid, attemptId: uuid, ...(capacity ? capacityField(capacity) : {}) };
   const validator = {
     $jsonSchema: {
@@ -396,7 +403,7 @@ export function activityValidator(capacity?: CapacityContext): Document {
             complete: { enum: [true] },
             digest,
             ordinal,
-            provider: capacity ? smtpProvider : provider,
+            provider: providerSchema(capacity, enableSes),
             ...(capacity ? { recipientCounts: countsSchema(capacity) } : {}),
             template,
             correlation,

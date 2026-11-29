@@ -12,6 +12,7 @@ try {
     'test:lifecycle',
     'test:smtp',
     'test:sendgrid',
+    'test:ses',
     'test:mongodb',
     'test:s3',
     'test:azure',

@@ -5,6 +5,7 @@ export {
   defineLocalTemplate,
   defineSendGridHtmlTemplate,
   defineSendGridTemplate,
+  defineSesHtmlTemplate,
 } from './templates/registry';
 export { createEmailRelay, createEmailService } from './service';
 export { createEmailWorker } from './worker';
@@ -49,6 +50,8 @@ export type {
   SendGridHtmlTemplate,
   SendGridTemplate,
   SendGridTemplateConfig,
+  SesHtmlPreparedFields,
+  SesHtmlTemplate,
   TemplateCommand,
   TemplateDefinition,
   TemplateDefinitions,
@@ -69,6 +72,7 @@ export type {
   RetryClass,
   RetryHint,
   SendGridSnapshot,
+  SesSnapshot,
   SmtpSnapshot,
   SubmissionOutcome,
   SubmissionStage,

@@ -20,6 +20,7 @@
     "test/lifecycle/**/*.ts",
     "test/smtp/**/*.ts",
     "test/sendgrid/**/*.ts",
+    "test/ses/**/*.ts",
     "test/mongodb/**/*.ts",
     "test/s3/**/*.ts",
     "test/azure/**/*.ts",

@@ -11,6 +11,7 @@ import type {
   JsonValue,
   PreparedEmailCommand,
   ProviderRef,
+  SesEnvelope,
   SmtpCapacity,
   UnixMs,
 } from './message';
@@ -50,6 +51,21 @@ export type SendGridHtmlPreparedFields = Omit<PreparedFields<JsonObject>, 'value
   data?: never;
   contentKind?: never;
 };
+
+/** Final SES content and delivery fields. All mailboxes, including From and Reply-To, are address-only. */
+export type SesHtmlPreparedFields = Omit<PreparedFields<JsonObject>, keyof EmailEnvelope | 'values'> &
+  Partial<SesEnvelope> & {
+    /** Nonblank, header-safe subject, at most 512 UTF-8 bytes. */
+    subject: string;
+    /** Final, nonempty HTML, at most 512 KiB in UTF-8. */
+    html: string;
+    /** Omit for HTML-only mail; when supplied, nonempty and at most 256 KiB in UTF-8. */
+    text?: string;
+    values?: never;
+    templateId?: never;
+    data?: never;
+    contentKind?: never;
+  };
 
 /** Trusted, explicitly configured content. Do not derive file paths from command input. */
 export type LocalSource =
@@ -92,10 +108,24 @@ export type SendGridHtmlTemplate<I> = Omit<TemplateDefinition<I, JsonObject>, 'p
   prepare: (input: NoInfer<I>, context: PrepareContext) => Awaitable<SendGridHtmlPreparedFields>;
 };
 
+/** A live SES definition that returns final HTML, with optional plain text. */
+export type SesHtmlTemplate<I> = Omit<TemplateDefinition<I, JsonObject>, 'defaults' | 'parseData' | 'prepare'> & {
+  kind: 'ses-html';
+  defaults?: Pick<Partial<SesEnvelope>, 'from' | 'replyTo'>;
+  templateId?: never;
+  parseData?: never;
+  subject?: never;
+  html?: never;
+  text?: never;
+  /** May run again after a crash or overlapping admission misses; keep side effects idempotent. */
+  prepare: (input: NoInfer<I>, context: PrepareContext) => Awaitable<SesHtmlPreparedFields>;
+};
+
 // `never` lets each concrete preparer accept its own parsed input. It is not the public command input.
 type TemplateMapEntry = { parseInput: (input: unknown) => unknown } & (
   | (Omit<TemplateDefinition<never, JsonObject>, 'parseInput'> & (LocalTemplateConfig | SendGridTemplateConfig))
   | Omit<SendGridHtmlTemplate<never>, 'parseInput'>
+  | Omit<SesHtmlTemplate<never>, 'parseInput'>
 );
 
 export type TemplateMap = Readonly<Record<string, TemplateMapEntry>>;
@@ -104,7 +134,9 @@ type CheckedDefinition<T extends TemplateMapEntry> = TemplateMapEntry extends T
   ? T // A widened entry has already erased its concrete parser and preparer types.
   : T extends { parseData: (data: unknown) => infer D extends JsonObject }
     ? TemplateDefinition<ReturnType<T['parseInput']>, D>
-    : SendGridHtmlTemplate<ReturnType<T['parseInput']>>;
+    : T extends { kind: 'ses-html' }
+      ? SesHtmlTemplate<ReturnType<T['parseInput']>>
+      : SendGridHtmlTemplate<ReturnType<T['parseInput']>>;
 
 export type TemplateDefinitions<T extends TemplateMap> = T & {
   [K in keyof T]: CheckedDefinition<T[K]>;
@@ -114,10 +146,11 @@ type ProviderByTemplateKind = {
   handlebars: Extract<ProviderRef, { kind: 'smtp' }>;
   sendgrid: Extract<ProviderRef, { kind: 'sendgrid' }>;
   'sendgrid-html': Extract<ProviderRef, { kind: 'sendgrid' }>;
+  'ses-html': Extract<ProviderRef, { kind: 'ses' }>;
 };
 
 /**
- * The template key determines input and provider kind. A widened `TemplateMap` allows either provider.
+ * The template key determines input and provider kind. A widened `TemplateMap` allows any `ProviderRef`.
  * `intent` describes stable business meaning, not rendered data.
  * Keep `scheduleAt` stable on replay; schedules past the default 24-hour expiry need explicit `expiresAt` in `prepare`.
  */

@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { createEmailRelay } from '@web-ts-toolkit/email-service';
 import { verifyCapacityBindings } from './readme-build/capacity-mixed.mjs';
 import { prepared } from './readme-build/readme-local.mjs';
 import { smtp } from './readme-build/readme-smtp-profile.mjs';
 import { admission, resumed, batch, worker } from './readme-build/readme-batch.mjs';
 import { openStore } from './readme-build/readme-mongoose.mjs';
+import { openSesStore } from './readme-build/readme-ses-mongoose.mjs';
+import { stageSesReceipt } from './readme-build/readme-ses-html.mjs';
 import { configureCapacityLane } from './readme-build/readme-smtp-capacity.mjs';
 import './readme-build/readme-entry-types.mjs';
 import { inspectResults } from './readme-build/readme-results.mjs';
@@ -27,6 +30,15 @@ try {
   const { job, page } = await inspectResults(durable.store, admission.items[0].job.jobId);
   assert.equal(job, null);
   assert.deepEqual(page, { items: [] });
+
+  const sesStore = await openSesStore(durable.connection);
+  const stagedReceipt = await stageSesReceipt(42);
+  const relay = createEmailRelay({ scope: stagedReceipt.scope, store: sesStore });
+  const sesAdmission = await relay.enqueuePrepared(stagedReceipt);
+  assert.equal(sesAdmission.status, 'enqueued');
+  assert.deepEqual(sesAdmission.job.provider, stagedReceipt.snapshot.provider);
+  assert.equal((await relay.enqueuePrepared(stagedReceipt)).status, 'replayed');
+
   const opted = await configureCapacityLane(durable.connection, {
     key: 'large-smtp',
     host: 'smtp.example.invalid',

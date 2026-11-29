@@ -1,6 +1,6 @@
 import type { EmailAttemptId, EmailJobId, EmailSnapshot, ResolvedAttachment, SmtpCapacity, UnixMs } from './message';
 
-/** Outcome of submission only, never an inbox-delivery receipt. Sandbox is `validated`, not `accepted`. */
+/** Outcome of submission only, never an inbox-delivery receipt. SendGrid sandbox success is `validated`. */
 export type SubmissionOutcome =
   | 'unsubmitted'
   | 'accepted'
@@ -21,7 +21,7 @@ export type SubmissionStage =
   | 'data'
   | 'http';
 
-/** Zero-based index in the frozen group; no addresses. SendGrid provides no synchronous recipient results. */
+/** SMTP recipient evidence: a zero-based index in the frozen group, with no addresses. */
 export type RecipientResult = {
   readonly group: 'to' | 'cc' | 'bcc';
   readonly index: number;
@@ -108,7 +108,9 @@ type TransportEvidence<
 /**
  * Submission evidence discriminated by `reason`. Full SMTP acceptance requires a nonempty
  * all-accepted tuple. Use `createSmtpAcceptanceResult` to check a dynamic list or produce
- * partial acceptance. The worker still checks the actual envelope and profile kind/mode.
+ * partial acceptance. SES acceptance requires `providerMessageId`; SendGrid live acceptance can omit it.
+ * Both HTTP providers can supply a retry floor on a confirmed throttle. The worker still checks the actual
+ * envelope and profile kind/mode.
  * Invalid evidence after handoff is unknown, not permission to retry.
  */
 export type ProviderResult =
@@ -120,6 +122,9 @@ export type ProviderResult =
   | ProviderEvidence<'sendgrid_validated', 'validated', 'never', 'http'>
   | ProviderEvidence<'sendgrid_throttled', 'rejected', 'safe_transient', 'http', { retryHint?: ThrottleHint }>
   | ProviderEvidence<'sendgrid_rejected', 'rejected', 'never', 'http'>
+  | ProviderEvidence<'ses_accepted', 'accepted', 'never', 'http', { providerMessageId: string }>
+  | ProviderEvidence<'ses_throttled', 'rejected', 'safe_transient', 'http', { retryHint?: ThrottleHint }>
+  | ProviderEvidence<'ses_rejected', 'rejected', 'never', 'http'>
   | TransportEvidence<'not_transmitted', 'unsubmitted', 'safe_transient'>
   | TransportEvidence<'provider_configuration', 'unsubmitted', 'never'>
   | TransportEvidence<'transport_uncertain' | 'provider_timeout' | 'provider_aborted', 'unknown', 'never'>;
@@ -135,6 +140,8 @@ export type ProviderCall = { signal: AbortSignal; timeoutMs: number };
 export type SmtpSnapshot = Extract<EmailSnapshot, { kind: 'smtp' }>;
 /** Narrow final HTML with `snapshot.contentKind === 'html'`. Hosted template snapshots omit `contentKind`. */
 export type SendGridSnapshot = Extract<EmailSnapshot, { kind: 'sendgrid' }>;
+/** Frozen final HTML for a live SES profile, with address-only mailboxes and optional plain text. */
+export type SesSnapshot = Extract<EmailSnapshot, { kind: 'ses' }>;
 
 export interface PreparedEmailSubmission {
   /** One-shot I/O. Settle only once cancellation/deadline handling makes further send I/O impossible. */
@@ -148,4 +155,7 @@ export interface EmailProvider<M extends EmailSnapshot> {
   prepare(input: ProviderSubmission<M>): PreparedEmailSubmission;
 }
 
-export type ConfiguredEmailProvider = EmailProvider<SmtpSnapshot> | EmailProvider<SendGridSnapshot>;
+export type ConfiguredEmailProvider =
+  | EmailProvider<SmtpSnapshot>
+  | EmailProvider<SendGridSnapshot>
+  | EmailProvider<SesSnapshot>;

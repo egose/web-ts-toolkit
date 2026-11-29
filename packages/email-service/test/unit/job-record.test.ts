@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { PROJECTION_PERMIT_MS } from '../../src/constants';
 import {
+  activityDigest,
+  activityFor,
   activityPage,
   readActivityCriteria,
   readProjectionPermit,
@@ -22,7 +24,20 @@ import {
   type JobDecision,
 } from '../../src/internal/job-transitions';
 import { readClaim, readFinish, readStoreAdmission } from '../../src/internal/store-codecs';
-import { A, AMBIGUOUS, B, DAY, LEASE, accepted, admission, claimData, finishData } from '../conformance/store-fixtures';
+import {
+  A,
+  AMBIGUOUS,
+  B,
+  DAY,
+  GRID,
+  LEASE,
+  SMTP,
+  accepted,
+  admission,
+  claimData,
+  finishData,
+  fixtureId,
+} from '../conformance/store-fixtures';
 import { NOW } from './template-fixtures';
 
 const at = (now: number) => ({ now, revision: randomUUID() });
@@ -194,6 +209,42 @@ describe('backend-independent V1 logical job and activity port', () => {
       expect(() => readProviderResult(invalid, snapshot.provider, attemptId, snapshot.envelope)).toThrow(
         expect.objectContaining({ code: 'invalid_command' }),
       );
+    }
+  });
+
+  it('preserves the original SMTP and SendGrid activity digests', () => {
+    const jobId = fixtureId(1);
+    const attemptId = fixtureId(2);
+    const template = { key: 'example', revision: 'v1' };
+    const gridAcceptance = {
+      outcome: 'accepted',
+      stage: 'http',
+      reason: 'sendgrid_accepted',
+      retry: 'never',
+      providerMessageId: 'old-provider-id',
+    } as const;
+    // Captured on 2a9cfc01, before SES was added.
+    for (const [provider, result, digest] of [
+      [SMTP, accepted(attemptId), '057f2c66926d3235c5aa5826b73c94a7a6fffa30ff5011bf770e48fdab0f55d3'],
+      [GRID, gridAcceptance, 'cab0c12ffd20565c2c9d53952088e6212c073dcbd77d348fe2f219a407965c39'],
+    ] as const) {
+      const activity = activityFor(
+        { scope: A, jobId, provider, template, correlation: {} },
+        {
+          jobId,
+          attemptId,
+          operationId: fixtureId(3),
+          ordinal: 1,
+          startedAt: NOW,
+          handedOffAt: NOW,
+          finishedAt: NOW + 1,
+          result,
+          disposition: 'accepted',
+          reason: result.reason,
+        },
+      );
+      expect(activityDigest(activity)).toBe(digest);
+      expect(readStoredActivity(A, json({ activity, digest }))).toEqual({ activity, digest });
     }
   });
 });

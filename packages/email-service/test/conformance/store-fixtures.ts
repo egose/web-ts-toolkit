@@ -74,7 +74,7 @@ export function admission(
     jobId?: string;
     content?: string;
     intent?: string;
-    provider?: ProviderRef;
+    provider?: Exclude<ProviderRef, { kind: 'ses' }>;
     priority?: number;
     expiresAt?: number;
     scheduleAt?: number;

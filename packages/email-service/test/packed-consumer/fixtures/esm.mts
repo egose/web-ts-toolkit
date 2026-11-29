@@ -21,6 +21,7 @@ import {
   type EmailRelay,
   type EmailRelayOptions,
   type EmailService,
+  type EmailSnapshot,
   type EmailStore,
   type EmailWorker,
   type JsonObject,
@@ -33,6 +34,8 @@ import {
   type SendGridHtmlTemplate,
   type SendGridSnapshot,
   type SendGridTemplate,
+  type SesHtmlTemplate,
+  type SesSnapshot,
   type SmtpCapacity,
   type TemplateCommand,
   type TemplateDefinitions,
@@ -53,6 +56,8 @@ import type { SmtpProviderOptions } from '@web-ts-toolkit/email-service/smtp';
 export type { ManagedAttachmentStore as NotOnRoot } from '@web-ts-toolkit/email-service';
 // @ts-expect-error Vendor types live at the adapter boundary, not the common entry.
 export type { S3AttachmentStoreOptions as NotOnCommon } from '@web-ts-toolkit/email-service/attachments';
+// @ts-expect-error SES SDK configuration lives at /ses, not the root.
+export type { SesProviderOptions as SesOptionsNotOnRoot } from '@web-ts-toolkit/email-service';
 
 const invoiceTemplate = defineSendGridHtmlTemplate({
   kind: 'sendgrid-html',
@@ -70,6 +75,7 @@ type Templates = {
   receipt: LocalTemplate<{ invoiceId: string }, { cents: number }>;
   reminder: SendGridTemplate<{ hours: number }, { details: { hours: number } }>;
   invoice: typeof invoiceTemplate;
+  sesReceipt: SesHtmlTemplate<number>;
 };
 export type Definitions = TemplateDefinitions<Templates>;
 
@@ -104,17 +110,28 @@ export const invoice = {
   intent: { invoiceId: 42 },
 } satisfies EmailCommand<Templates>;
 
+export const sesReceipt = {
+  templateKey: 'sesReceipt',
+  input: 42,
+  provider: { kind: 'ses', key: 'transactional-ses', mode: 'live' },
+  key: { kind: 'single', idempotencyKey: 'ses-receipt-42' },
+  intent: { invoiceId: 42 },
+} satisfies EmailCommand<Templates>;
+
 const liveRef = { ...reminder.provider, mode: 'live' } as const;
 
 export function sharedCommands(accept: (command: TemplateCommand<TemplateMap>) => void) {
   accept(receipt);
   accept(reminder);
   accept(invoice);
+  accept(sesReceipt);
   accept({ ...reminder, provider: liveRef });
   // @ts-expect-error Widening does not allow sandbox for SMTP.
   accept({ ...receipt, provider: { ...receipt.provider, mode: 'sandbox' } });
   // @ts-expect-error Widening does not add new modes to SendGrid.
   accept({ ...reminder, provider: { ...reminder.provider, mode: 'preview' } });
+  // @ts-expect-error Widening does not allow sandbox for SES.
+  accept({ ...sesReceipt, provider: { ...sesReceipt.provider, mode: 'sandbox' } });
 }
 
 export function batchFixture(service: EmailService<Templates>, worker: EmailWorker): Promise<EmailBatchResult> {
@@ -144,6 +161,9 @@ export function admissionOnly(
   void service.enqueue({ ...invoice, provider: { ...invoice.provider, kind: 'sendgrid-html' } });
   // @ts-expect-error SendGrid supports live and sandbox modes for HTML too.
   void service.enqueue({ ...invoice, provider: { ...invoice.provider, mode: 'preview' } });
+  void service.enqueue(sesReceipt);
+  // @ts-expect-error An SES definition requires an SES profile, including when the SendGrid mode is live.
+  void service.enqueue({ ...sesReceipt, provider: liveRef });
   const { key, ...command } = receipt;
   void batch.enqueueBatch({ batchId: key.idempotencyKey, items: [{ itemId: 'notice', command }] });
   const wrongInput = { ...command, input: reminder.input };
@@ -205,6 +225,7 @@ const live = {
 } satisfies ProviderResult;
 const sandbox = { outcome: 'validated', retry: 'never', stage: 'http', reason: 'sendgrid_validated' } as const;
 const throttle = { outcome: 'rejected', retry: 'safe_transient', stage: 'http', reason: 'sendgrid_throttled' } as const;
+const sesAccepted = { ...live, reason: 'ses_accepted' } satisfies ProviderResult;
 const refusal = {
   outcome: 'rejected',
   retry: 'safe_transient',
@@ -226,8 +247,10 @@ export const providerResults = [
   smtpAccepted,
   acceptSmtpRecipients([bcc, to]),
   live,
+  sesAccepted,
   sandbox,
   { ...throttle, retryHint: { notBefore: 0 } },
+  { ...throttle, reason: 'ses_throttled', retryHint: { delayMs: 200 } },
   refusal,
   { outcome: 'unknown', retry: 'never', stage: 'data', reason: 'transport_uncertain', recipients: [bcc] },
   { outcome: 'unsubmitted', retry: 'safe_transient', stage: 'connect', reason: 'not_transmitted' },
@@ -277,6 +300,10 @@ export function rejectInvalidEvidence(check: (result: ProviderResult) => void) {
   check({ ...live, messageId: smtpAccepted.messageId });
   // @ts-expect-error SendGrid live acceptance does not return recipient evidence
   check({ ...live, recipients: [to] });
+  // @ts-expect-error SES acceptance requires a provider message ID
+  check({ outcome: 'accepted', retry: 'never', stage: 'http', reason: 'ses_accepted' });
+  // @ts-expect-error SES acceptance does not return recipient evidence
+  check({ ...sesAccepted, recipients: [to] });
 }
 
 export function rejectInvalidConstruction(result: ReturnType<typeof createSmtpAcceptanceResult>) {
@@ -306,6 +333,10 @@ export const code: EmailErrorCode = new EmailError('write_unconfirmed').code;
 export const smtp: SmtpProviderOptions = { key: 'local', host: 'smtp.example.test', tls: 'starttls' };
 export const sendgrid: SendGridProviderOptions = { key: 'test', apiKey: 'synthetic-key', mode: 'sandbox' };
 export const mailSend: EmailProvider<SendGridSnapshot> = createSendGridProvider(sendgrid);
+
+export function narrowSesSnapshot(snapshot: EmailSnapshot): SesSnapshot | null {
+  return snapshot.kind === 'ses' ? snapshot : null;
+}
 
 export function checkSendGridSnapshots(input: ProviderSubmission<SendGridSnapshot>) {
   const { snapshot } = input;

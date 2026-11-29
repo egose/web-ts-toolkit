@@ -98,7 +98,7 @@ export function templates(expiresAt?: number) {
   };
 }
 
-export function commandFor(provider: ProviderRef, scheduleAt?: number) {
+export function commandFor(provider: Exclude<ProviderRef, { kind: 'ses' }>, scheduleAt?: number) {
   const common = {
     key: { kind: 'single', idempotencyKey: 'lifecycle' } as const,
     input: NAME,

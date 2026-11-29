@@ -127,6 +127,7 @@ export const MONGOOSE_DEFAULT_NAMES = Object.freeze({
 
 export const SMTP_DEFAULT_PORTS = Object.freeze({ implicit: 465, starttls: 587 });
 export const SMTP_MIN_TLS_VERSION = 'TLSv1.2';
+export const HTTPS_RESPONSE_MAX_BYTES = 64 * KiB;
 export const SENDGRID_DEFAULT_MODE = 'live';
 export const SENDGRID_REQUEST_MAX_BYTES = 8 * MiB;
-export const SENDGRID_RESPONSE_MAX_BYTES = 64 * KiB;
+export const SES_REQUEST_MAX_BYTES = 8 * MiB;

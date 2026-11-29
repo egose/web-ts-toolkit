@@ -1,6 +1,11 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it, vi } from 'vitest';
-import { createEmailTemplateRegistry, type JsonObject, type SendGridSnapshot } from '../../src';
+import {
+  createEmailTemplateRegistry,
+  defineSendGridHtmlTemplate,
+  type JsonObject,
+  type SendGridSnapshot,
+} from '../../src';
 import { MESSAGE_LIMITS as L } from '../../src/constants';
 import { canonicalJson } from '../../src/internal/canonical-json';
 import { encodeAdmissionKey, parseCommandIdentity, validatePreparedCommand } from '../../src/internal/command-codecs';
@@ -22,6 +27,7 @@ import {
   local,
   ManualClock,
   NOW,
+  parseTitle,
   remote,
   remoteCommand,
   SCOPE,
@@ -188,6 +194,32 @@ describe('registry-independent admission identity and staged validation', () => 
     expect(() =>
       validatePreparedCommand(SCOPE, { ...prepared, snapshot: { ...prepared.snapshot, provider: command.provider } }),
     ).toThrow(expect.objectContaining({ code: 'provider_mismatch' }));
+  });
+
+  it('preserves the original SMTP and final HTML SendGrid staged hashes', async () => {
+    const fixedHtml = defineSendGridHtmlTemplate({
+      kind: 'sendgrid-html',
+      revision: 'rev1',
+      defaults: { from: FROM },
+      parseInput: parseTitle,
+      prepare: () => ({
+        to: [TO],
+        subject: 'Literal receipt',
+        html: '<p>{{literal}} 🌿</p>',
+        text: 'Literal receipt 🌿',
+      }),
+    });
+    const registry = createEmailTemplateRegistry({ local, fixedHtml }, { clock: new ManualClock() });
+    const smtp = await registry.prepare(SCOPE, command);
+    const grid = await registry.prepare(SCOPE, { ...remoteCommand, templateKey: 'fixedHtml' });
+    // Captured on 2a9cfc01, before SES was added.
+    expect(smtp.fingerprint).toBe('ff383ce2e3ad0a904991ee24e32d7845353553e95e74e689062a53b66190b05d');
+    expect(smtp.snapshotHash).toBe('21e5753008db6e0cbfcebb10e6b93d08c7840a0fa463e248eaa83c4cda47aee2');
+    expect(grid.fingerprint).toBe('ef66f807deb5210c3d4507e4431a8518a9f241baa84915d41e8201dbca808b9d');
+    expect(grid.snapshotHash).toBe('89746368de4da1737a607d9cad6595b04f8b717bbcc86450132cfa409b126510');
+    for (const staged of [smtp, grid]) {
+      expect(validatePreparedCommand(SCOPE, JSON.parse(JSON.stringify(staged)))).toEqual(staged);
+    }
   });
 
   it('round-trips final SendGrid HTML and rejects changed content with a stale hash', () => {

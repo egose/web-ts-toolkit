@@ -7,7 +7,15 @@ import {
   TEMPLATE_CACHE_ENTRIES,
   TEMPLATE_MAX_PENDING,
 } from '../constants';
-import type { CallOptions, EmailEnvelope, EmailSnapshot, JsonObject, PreparedEmailCommand } from '../contracts/message';
+import type {
+  CallOptions,
+  EmailEnvelope,
+  EmailSnapshot,
+  JsonObject,
+  PreparedEmailCommand,
+  ProviderRef,
+  SesEnvelope,
+} from '../contracts/message';
 import type {
   EmailCommand,
   EmailTemplateRegistry,
@@ -16,6 +24,7 @@ import type {
   PrepareContext,
   SendGridHtmlTemplate,
   SendGridTemplate,
+  SesHtmlTemplate,
   TemplateDefinitions,
   TemplateMap,
   TemplateRegistryOptions,
@@ -38,8 +47,8 @@ import {
   validateCorrelation,
   validateEnvelope,
   validateExpiry,
+  validateFinalHtmlContent,
   validateMailbox,
-  validateSendGridHtmlContent,
 } from '../internal/message-codecs';
 import { assertSmtpAttachmentTypes } from '../internal/smtp-attachments';
 import {
@@ -72,6 +81,14 @@ export function defineSendGridHtmlTemplate<I>(definition: SendGridHtmlTemplate<I
   return definition;
 }
 
+/**
+ * Type a final HTML SES definition, inferring its command input from `parseInput`.
+ * Return the final subject and body from `prepare`; the host handles interpolation and escaping.
+ */
+export function defineSesHtmlTemplate<I>(definition: SesHtmlTemplate<I>): SesHtmlTemplate<I> {
+  return definition;
+}
+
 type ParseData = (value: unknown) => unknown;
 
 type Definition = Readonly<{
@@ -90,7 +107,15 @@ type Definition = Readonly<{
       }>
     | Readonly<{ kind: 'sendgrid'; templateId: string; parseData: ParseData }>
     | Readonly<{ kind: 'sendgrid-html' }>
+    | Readonly<{ kind: 'ses-html' }>
   );
+
+const providerByTemplateKind = {
+  handlebars: 'smtp',
+  sendgrid: 'sendgrid',
+  'sendgrid-html': 'sendgrid',
+  'ses-html': 'ses',
+} as const satisfies Record<Definition['kind'], ProviderRef['kind']>;
 
 function readDefinition(value: unknown): Definition {
   const code = 'invalid_config';
@@ -101,17 +126,18 @@ function readDefinition(value: unknown): Definition {
     code,
   );
   const defaults = readRecord(raw.defaults === undefined ? {} : raw.defaults, [], ['from', 'replyTo'], code);
+  const addressOnly = raw.kind === 'ses-html';
   const base = {
     revision: identifier(raw.revision, code),
     defaults: Object.freeze({
-      ...(defaults.from === undefined ? {} : { from: validateMailbox(defaults.from, code) }),
-      ...(defaults.replyTo === undefined ? {} : { replyTo: validateMailbox(defaults.replyTo, code) }),
+      ...(defaults.from === undefined ? {} : { from: validateMailbox(defaults.from, code, addressOnly) }),
+      ...(defaults.replyTo === undefined ? {} : { replyTo: validateMailbox(defaults.replyTo, code, addressOnly) }),
     }),
     parseInput: requireCallback(raw.parseInput) as Definition['parseInput'],
     // Dispatch always pairs this callback with the input parser of this same definition.
     prepare: requireCallback(raw.prepare) as Definition['prepare'],
   };
-  if (raw.kind === 'sendgrid-html') {
+  if (raw.kind === 'sendgrid-html' || raw.kind === 'ses-html') {
     if (['parseData', 'subject', 'html', 'text', 'templateId'].some((key) => Object.hasOwn(raw, key))) invalid(code);
     return Object.freeze({ ...base, kind: raw.kind });
   }
@@ -158,7 +184,7 @@ function captureFields(
   capacity?: CapacityContext,
 ) {
   const code = 'invalid_snapshot';
-  const isHtml = definition.kind === 'sendgrid-html';
+  const isHtml = definition.kind === 'sendgrid-html' || definition.kind === 'ses-html';
   const fields = readRecord(
     raw,
     isHtml ? ['subject', 'html'] : ['values'],
@@ -190,12 +216,7 @@ function captureFields(
   const correlation = validateCorrelation(fields.correlation === undefined ? {} : fields.correlation);
   const metadata = { envelope, expiresAt, priority, attachments, correlation };
   if (isHtml) {
-    const htmlContent = validateSendGridHtmlContent({
-      subject: fields.subject,
-      html: fields.html,
-      ...(Object.hasOwn(fields, 'text') ? { text: fields.text } : {}),
-    });
-    return { metadata, htmlContent };
+    return { metadata, htmlContent: validateFinalHtmlContent(fields) };
   }
   const values = copyJsonObject(fields.values, MESSAGE_LIMITS.dataBytes, 'invalid_data');
   const { parseData } = definition;
@@ -250,7 +271,7 @@ export function createEmailTemplateRegistry<const T extends TemplateMap>(
     assertCapacityProvider(provider, capacity, 'provider_mismatch');
     const definition = registered.get(templateKey);
     if (!definition) invalid('template_not_found');
-    if ((definition.kind === 'handlebars' ? 'smtp' : 'sendgrid') !== provider.kind) invalid('provider_mismatch');
+    if (providerByTemplateKind[definition.kind] !== provider.kind) invalid('provider_mismatch');
     if (pending >= maxPending) invalid('busy');
     pending++;
     const slot = new CallbackSlot(() => pending--);
@@ -283,6 +304,10 @@ export function createEmailTemplateRegistry<const T extends TemplateMap>(
       let snapshot: EmailSnapshot;
       if (provider.kind === 'sendgrid' && htmlContent !== undefined) {
         snapshot = Object.freeze({ ...base, kind: provider.kind, provider, contentKind: 'html', ...htmlContent });
+      } else if (provider.kind === 'ses' && htmlContent !== undefined) {
+        // captureFields validated the envelope against this exact provider kind.
+        const envelope = base.envelope as SesEnvelope;
+        snapshot = Object.freeze({ ...base, envelope, kind: provider.kind, provider, ...htmlContent });
       } else if (provider.kind === 'smtp' && definition.kind === 'handlebars' && data !== undefined) {
         const content = await renderer.render(templateKey, definition, data, budget, slot);
         snapshot = Object.freeze({ ...base, kind: provider.kind, provider, ...capacityTag(capacity), ...content });

@@ -11,6 +11,7 @@ const packageUrl = pathToFileURL(packageDir).href;
 const externals = {
   index: (specifier) => specifier === 'handlebars/dist/cjs/handlebars.js',
   smtp: (specifier) => specifier.startsWith('nodemailer/'),
+  ses: (specifier) => specifier === '@aws-sdk/client-sesv2',
   'attachments-s3': (specifier) => specifier === '@aws-sdk/client-s3',
   'attachments-azure': (specifier) => specifier === '@azure/storage-blob',
 };

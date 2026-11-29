@@ -23,6 +23,7 @@ const entries = {
   '.': 'index',
   './smtp': 'smtp',
   './sendgrid': 'sendgrid',
+  './ses': 'ses',
   './mongoose': 'mongoose',
   './attachments': 'attachments',
   './attachments/mongoose': 'attachments-mongoose',
@@ -30,11 +31,19 @@ const entries = {
   './attachments/azure': 'attachments-azure',
 };
 const aws = '@aws-sdk/client-s3';
+const sesSdk = '@aws-sdk/client-sesv2';
 const azure = '@azure/storage-blob';
-const peerFloors = { mongoose: '9.12.2', nodemailer: '10.6.0', [aws]: '3.1167.0', [azure]: '12.34.0' };
-const declarationPeers = [aws, azure, 'mongoose'];
+const peerFloors = {
+  mongoose: '9.12.2',
+  nodemailer: '10.6.0',
+  [aws]: '3.1167.0',
+  [sesSdk]: '3.1167.0',
+  [azure]: '12.34.0',
+};
+const declarationPeers = [aws, sesSdk, azure, 'mongoose'];
 const peerTypeEntries = {
   [aws]: ['./attachments/s3'],
+  [sesSdk]: ['./ses'],
   [azure]: ['./attachments/azure'],
   mongoose: ['./mongoose', './attachments/mongoose'],
 };
@@ -45,6 +54,7 @@ const profiles = {
   'mongoose-only': { mongoose: peerFloors.mongoose },
   's3-only': { [aws]: peerFloors[aws] },
   'azure-only': { [azure]: peerFloors[azure] },
+  'ses-only': { [sesSdk]: peerFloors[sesSdk] },
   all: peerFloors,
 };
 const rootRequire = createRequire(join(repoRoot, 'package.json'));
@@ -134,6 +144,7 @@ function checkManifest(packageDir, pack, release, output, version) {
   assert.deepEqual(Object.keys(manifest.exports).sort(), Object.keys(entries).sort());
   assert.deepEqual(manifest.peerDependencies, {
     [aws]: '>=3.1167.0 <4',
+    [sesSdk]: '>=3.1167.0 <4',
     [azure]: '>=12.34.0 <13',
     mongoose: '>=9.12.2 <10',
     nodemailer: '>=10.6.0 <11',
@@ -207,9 +218,16 @@ function checkJSDoc(packageDir, packedFiles) {
     'SendGridHtmlPreparedFields.html': /Final, nonempty HTML, at most 512 KiB in UTF-8/,
     'SendGridHtmlPreparedFields.text': /Omit for HTML-only mail; when supplied, nonempty and at most 256 KiB/,
     SendGridSnapshot: /`snapshot\.contentKind === 'html'`[\s\S]*Hosted template snapshots omit `contentKind`/,
+    defineSesHtmlTemplate: /inferring its command input from `parseInput`[\s\S]*interpolation and escaping/,
+    SesHtmlTemplate: /live SES definition that returns final HTML, with optional plain text/,
+    SesHtmlPreparedFields: /including From and Reply-To, are address-only/,
+    'SesHtmlPreparedFields.subject': /Nonblank, header-safe subject, at most 512 UTF-8 bytes/,
+    'SesHtmlPreparedFields.html': /Final, nonempty HTML, at most 512 KiB in UTF-8/,
+    'SesHtmlPreparedFields.text': /Omit for HTML-only mail; when supplied, nonempty and at most 256 KiB/,
+    SesSnapshot: /Frozen final HTML for a live SES profile, with address-only mailboxes/,
     createEmailTemplateRegistry: /isolated registry/,
     EmailCommand: /scoped idempotency/,
-    TemplateCommand: /widened `TemplateMap` allows either provider/,
+    TemplateCommand: /widened `TemplateMap` allows any `ProviderRef`/,
     'TemplateDefinition.parseInput': /declared input shape[\s\S]*`command.input`[\s\S]*`prepare`/,
     scheduleAt: /Earliest eligible time[\s\S]*precede the snapshot expiry/,
     'PreparedFields.expiresAt': /24 hours from preparation[\s\S]*30 days from preparation[\s\S]*Frozen/,
@@ -231,6 +249,7 @@ function checkJSDoc(packageDir, packedFiles) {
     'MemoryEmailStoreOptions.smtpCapacity': /different namespace/,
     'SmtpProviderOptions.smtpCapacity': /Omit for the V1 cap of 50/,
     'MongooseEmailStoreOptions.smtpCapacity': /immutable binding/,
+    'MongooseEmailStoreOptions.enableSes': /separate V1 pair[\s\S]*two distinct collection names[\s\S]*legacy catalog/,
     createEmailService: /Scope-bound admission only/,
     createEmailRelay: /without a registry[\s\S]*original scope and binding/,
     enqueuePrepared: /does not join a host transaction/i,
@@ -245,10 +264,16 @@ function checkJSDoc(packageDir, packedFiles) {
     resolveUnknown: /exact open unknown attempt[\s\S]*`resolutions`/,
     ready: /V1 memory allows skipping readiness for legacy callers/,
     createMemoryEmailStore: /lost on restart/,
-    ProviderResult: /nonempty[\s\S]*all-accepted tuple[\s\S]*`createSmtpAcceptanceResult`/,
+    ProviderResult:
+      /nonempty[\s\S]*all-accepted tuple[\s\S]*`createSmtpAcceptanceResult`[\s\S]*SES acceptance requires `providerMessageId`/,
     createSmtpAcceptanceResult: /final DATA acknowledgement[\s\S]*preserving input order[\s\S]*`invalid_command`/,
     createSmtpProvider: /not inbox delivery/,
     createSendGridProvider: /with no SDK or peer[\s\S]*hosted dynamic templates[\s\S]*final HTML in live and sandbox/,
+    createSesProvider:
+      /at most one verified regional HTTPS POST[\s\S]*no SDK retries or redirects[\s\S]*not inbox delivery[\s\S]*`unknown` and no automatic retry/,
+    SesProviderOptions: /regional Amazon SES API v2 `SendEmail`/,
+    'SesProviderOptions.region': /explicit SES API region/,
+    'SesProviderOptions.credentials': /explicit identity or SDK credential provider[\s\S]*during `submit`/,
     createMongooseEmailStore: /caller-owned Mongoose/,
     checkManagedAttachmentRetention: /actual snapshot expiry[\s\S]*No storage access/,
     PutManagedAttachmentInput: /same revision and deadline/,
@@ -374,7 +399,7 @@ function checkDeclarations(consumer, env, packageDir, packedFiles, output, peers
     if (peers.mongoose) fixtures.push(`mongoose-${fixture}`);
     if (peers.nodemailer) fixtures.push(`smtp-${fixture}`);
     if (peers[aws]) fixtures.push(`s3-${fixture}`);
-    const emit = mode === 'NodeNext' && (profile === 'all' || profile === 'neither');
+    const emit = mode === 'NodeNext' && (profile === 'all' || profile === 'neither' || peers[sesSdk]);
     const args = [
       '--moduleResolution',
       mode,
@@ -639,6 +664,8 @@ test('installs npm tarballs and verifies the public package boundary', async (t)
             if (peers.mongoose) runRuntime(consumer, env, 'mongoose-runtime.mjs');
             checkMissingPeerTypes(consumer, env, peers);
             if (peers.nodemailer) runRuntime(consumer, env, 'smtp-runtime.mjs');
+            if (profile === 'neither') runRuntime(consumer, env, 'readme-ses.mjs');
+            if (peers[sesSdk]) runRuntime(consumer, env, 'readme-ses.mjs', 'worker');
 
             if (profile === 'neither') {
               checkJSDoc(packageDir, pack.files);
